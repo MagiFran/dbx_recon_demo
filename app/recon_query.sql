@@ -6,11 +6,14 @@
 -- Model: recon_matches links individual GL and external-system lines by their
 -- line_ref primary keys. Every logical match carries a match_id and a
 -- match_type of automatic or manual. The engine auto-matches only what it can
--- prove: a recon_key group present on both sides with exactly equal totals.
--- Everything else stays open for a human to match in the app, which enforces
--- that the selected lines tie out to the cent. No flags are needed in the
--- source tables — what cannot be proven automatically is simply left open.
--- Manual matches are made in the app and are always preserved.
+-- prove and only what is still open: a recon_key group whose unmatched lines
+-- are present on both sides with exactly equal rounded totals. Everything
+-- else stays open for a human to match in the app, which enforces that the
+-- selected lines tie out to the cent. Source data arrives in numbered batches
+-- from the data-generation notebook (Reset or Append); the engine matches
+-- whatever has not been reconciled yet. Existing matches — automatic and
+-- manual alike — are retained untouched until the notebook's Reset drops all
+-- data, so reruns are naturally idempotent.
 
 -- 1) Ensure the match table exists
 CREATE TABLE IF NOT EXISTS workspace.recon_demo.recon_matches (
@@ -24,26 +27,38 @@ CREATE TABLE IF NOT EXISTS workspace.recon_demo.recon_matches (
   matched_at TIMESTAMP
 );
 
--- 2) Automatic matching: tie out every provable group, preserve manual matches.
---    A group is auto-matched when it exists on both sides, its GL and external
---    totals are exactly equal, and it does not already carry a manual match.
-CREATE OR REPLACE TABLE workspace.recon_demo.recon_matches AS
-WITH manual_rows AS (
-  SELECT * FROM workspace.recon_demo.recon_matches WHERE match_type = 'manual'
+-- 2) Incremental automatic matching: INSERT matches for open lines only.
+--    A group is auto-matched when its still-open GL and external lines are
+--    present on both sides, their rounded totals are exactly equal, and the
+--    recon_key does not already appear in recon_matches (automatic or manual).
+--    No existing match row is ever rewritten, so retained matches keep their
+--    original matched_at timestamps and reruns match nothing twice.
+INSERT INTO workspace.recon_demo.recon_matches
+WITH matched_keys AS (
+  SELECT DISTINCT recon_key FROM workspace.recon_demo.recon_matches
 ),
-manual_keys AS (
-  SELECT DISTINCT recon_key FROM manual_rows
+gl_open AS (
+  SELECT l.recon_key, l.line_ref, l.amount
+  FROM workspace.recon_demo.gl_ledger l
+  WHERE NOT EXISTS (SELECT 1 FROM workspace.recon_demo.recon_matches m
+                    WHERE m.side = 'gl' AND m.line_ref = l.line_ref)
+),
+ext_open AS (
+  SELECT l.recon_key, l.line_ref, l.amount
+  FROM workspace.recon_demo.external_system l
+  WHERE NOT EXISTS (SELECT 1 FROM workspace.recon_demo.recon_matches m
+                    WHERE m.side = 'external' AND m.line_ref = l.line_ref)
 ),
 gl_agg AS (
   SELECT recon_key,
          ROUND(SUM(amount), 2) AS gl_total
-  FROM workspace.recon_demo.gl_ledger
+  FROM gl_open
   GROUP BY recon_key
 ),
 ext_agg AS (
   SELECT recon_key,
          ROUND(SUM(amount), 2) AS ext_total
-  FROM workspace.recon_demo.external_system
+  FROM ext_open
   GROUP BY recon_key
 ),
 candidates AS (
@@ -51,20 +66,18 @@ candidates AS (
   FROM gl_agg
   JOIN ext_agg ON gl_agg.recon_key = ext_agg.recon_key
   WHERE gl_agg.gl_total = ext_agg.ext_total
-    AND gl_agg.recon_key NOT IN (SELECT recon_key FROM manual_keys)
+    AND gl_agg.recon_key NOT IN (SELECT recon_key FROM matched_keys)
 ),
 gl_lines AS (
-  SELECT l.recon_key, l.line_ref, l.amount
-  FROM workspace.recon_demo.gl_ledger l
-  JOIN candidates c ON l.recon_key = c.recon_key
+  SELECT o.recon_key, o.line_ref, o.amount
+  FROM gl_open o
+  JOIN candidates c ON o.recon_key = c.recon_key
 ),
 ext_lines AS (
-  SELECT l.recon_key, l.line_ref, l.amount
-  FROM workspace.recon_demo.external_system l
-  JOIN candidates c ON l.recon_key = c.recon_key
+  SELECT o.recon_key, o.line_ref, o.amount
+  FROM ext_open o
+  JOIN candidates c ON o.recon_key = c.recon_key
 )
-SELECT * FROM manual_rows
-UNION ALL
 SELECT CONCAT('A-', regexp_replace(recon_key, '^RK-', '')) AS match_id,
        recon_key,
        'automatic' AS match_type,
@@ -85,8 +98,10 @@ SELECT CONCAT('A-', regexp_replace(recon_key, '^RK-', '')) AS match_id,
        current_timestamp() AS matched_at
 FROM ext_lines;
 
--- 3) Summarize matches and open items
-CREATE OR REPLACE TABLE workspace.recon_demo.recon_summary AS
+-- 3) Live summary: a view over the current data, so the KPIs are correct at
+--    all times — including right after a manual match, before the next run.
+--    run_ts is the live compute time (each query evaluates current_timestamp()).
+CREATE OR REPLACE VIEW workspace.recon_demo.recon_summary AS
 WITH per_match AS (
   SELECT match_id,
          MAX(match_type) AS match_type,

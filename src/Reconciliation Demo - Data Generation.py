@@ -6,7 +6,12 @@
 # MAGIC %md
 # MAGIC # Reconciliation Demo — Data Generation
 # MAGIC
-# MAGIC Seeded synthetic data for the GL vs external-system reconciliation demo: creates schema `workspace.recon_demo` and writes `gl_ledger` plus `external_system` with parameterized, known-by-construction discrepancies — amount mismatches, one-sided entries, duplicated settlements, many-to-one groups in both directions, journal-corrected groups (which tie out and auto-match), and key-mismatched adjustment pairs that only a human can match in the app. Fully rerunnable — each run regenerates both tables.
+# MAGIC Seeded synthetic data for the GL vs external-system reconciliation demo. The data lifecycle is controlled **only from this notebook**:
+# MAGIC
+# MAGIC * **Reset** — drops ALL demo data (source tables, matches — manual matches included — the summary view and the batch control table) and rebuilds a fresh backlog with parameterized scenario counts, known by construction.
+# MAGIC * **Append** — adds a new numbered batch of transactions to both source tables, continuing line-ref and recon-key numbering so every batch uses fresh keys. Seed = SEED + batch number, so each batch's content is deterministic.
+# MAGIC
+# MAGIC Appended data stays unreconciled until the next reconciliation run, which matches only open lines; existing automatic and manual matches are retained until a Reset drops them. The Streamlit app can only run the automatic reconciliation and create manual matches — it never creates, drops, or regenerates data.
 
 # COMMAND ----------
 
@@ -14,205 +19,301 @@
 import random
 from datetime import date, timedelta
 
-SEED = 42
-rng = random.Random(SEED)
+SEED = 42  # backlog seed; each appended batch uses SEED + batch_no
 
-# Group counts. The reconciliation notebook is verified against these numbers.
+# Backlog scenarios — rebuilt only by the Reset cell (which drops ALL data,
+# manual matches included). Counts are known by construction.
 PARAMS = {
-    "n_base_one_to_one": 4800,       # ordinary 1:1 groups (matched)
+    "n_base_one_to_one": 4800,       # ordinary 1:1 groups (auto-matched)
     "n_amount_mismatch": 20,         # both sides present, totals differ
     "n_missing_in_external": 30,    # groups only in the GL
     "n_missing_in_gl": 15,           # groups only in the external system (fees, chargebacks)
-    "n_duplicate_in_external": 10,   # external side repeats a line_ref (true duplicate)
+    "n_duplicate_in_external": 10,   # external side settles the same charge twice
     "n_installments": 15,            # 1 GL line settled by 2-4 external lines
-    "n_split_charges": 10,           # 2-3 GL lines (split across accounts) settle 1 external line
-    "n_corrected_groups": 5,         # GL posted wrong, then journal-corrected; group ties out and auto-matches
-    "n_manual_adjustments": 3,       # equal-amount pairs under different recon keys per side; human matches in app
+    "n_split_charges": 10,           # 2-3 GL lines settle 1 external line
+    "n_corrected_groups": 5,         # journal-corrected groups; tie out and auto-match
+    "n_key_mismatched": 3,           # equal amounts under different recon keys per side; human matches in app
 }
+
+# Incremental batch scenarios — appended by the Append cell, one batch per run
+APPEND_PARAMS = {
+    "n_base_one_to_one": 30,        # ordinary 1:1 groups (auto-matched)
+    "n_amount_mismatch": 1,         # both sides present, totals differ
+    "n_missing_in_external": 1,    # GL-only group
+    "n_missing_in_gl": 1,           # external-only group
+    "n_duplicate_in_external": 1,  # settled twice on the external side
+    "n_installments": 1,           # 1 GL line, 2-4 external lines
+    "n_split_charges": 1,           # 2-3 GL lines, 1 external line
+    "n_corrected_groups": 1,        # journal-corrected; ties out and auto-matches
+    "n_key_mismatched": 1,          # human-only pair
+}
+print(f"SEED {SEED} | Backlog: {sum(PARAMS.values())} groups | Append batch: {sum(APPEND_PARAMS.values())} groups")
 print(PARAMS)
+print(APPEND_PARAMS)
 
 # COMMAND ----------
 
-# DBTITLE 1,Create schema
-spark.sql("CREATE SCHEMA IF NOT EXISTS workspace.recon_demo")
-print("Schema workspace.recon_demo ready")
+# DBTITLE 1,Generation helpers
+from datetime import datetime
 
-# COMMAND ----------
+SCHEMA = "workspace.recon_demo"
 
-# DBTITLE 1,Generate GL and external-system data
 GL_ACCOUNTS = ["4000-Sales", "4100-Services", "5000-Marketing", "6000-Operations",
-                "6100-IT", "6200-Facilities", "7000-Travel"]
+               "6100-IT", "6200-Facilities", "7000-Travel"]
 DEPARTMENTS = ["Finance", "Marketing", "Operations", "IT", "HR", "Sales"]
 PROCESSORS = ["Stripe", "Adyen", "PayPal", "Worldpay", "Checkout.com"]
 VENDORS = ["Acme Corp", "Globex", "Initech", "Umbrella Ltd", "Soylent Green",
            "Hooli", "Pied Piper", "Vandelay Industries"]
 
-key_seq = 0
-gl_seq = 0
-ext_seq = 0
-gl_rows = []
-ext_rows = []
+GL_SCHEMA_DDL = "recon_key STRING, line_ref STRING, gl_account STRING, department STRING, description STRING, amount DOUBLE, entry_date DATE"
+EXT_SCHEMA_DDL = "recon_key STRING, line_ref STRING, processor STRING, description STRING, amount DOUBLE, settled_date DATE"
+BATCH_EXP_DDL = ("batch_no INT, gl_lines INT, ext_lines INT, auto_groups INT, "
+                 "open_gl INT, open_ext INT, m2o_gl_one INT, m2o_gl_many INT, "
+                 "adj_pairs INT, created_at TIMESTAMP")
 
-def new_recon_key():
-    global key_seq
-    key_seq += 1
-    return f"RK-{key_seq:06d}"
 
-def random_date():
-    return date.today() - timedelta(days=rng.randint(1, 365))
+def batch_expectations(params, gl_rows, ext_rows):
+    """Known-by-construction reconciliation expectations for one batch of `params`."""
+    return {
+        "gl_lines": len(gl_rows),
+        "ext_lines": len(ext_rows),
+        # groups whose GL and external totals tie: auto-matched by the engine
+        "auto_groups": (params["n_base_one_to_one"] + params["n_installments"]
+                        + params["n_split_charges"] + params["n_corrected_groups"]),
+        "open_gl": (params["n_amount_mismatch"] + params["n_missing_in_external"]
+                    + params["n_duplicate_in_external"] + params["n_key_mismatched"]),
+        "open_ext": (params["n_amount_mismatch"] + params["n_missing_in_gl"]
+                     + 2 * params["n_duplicate_in_external"] + params["n_key_mismatched"]),
+        "m2o_gl_one": params["n_installments"],                       # 1 GL line, many external
+        "m2o_gl_many": params["n_split_charges"] + params["n_corrected_groups"],  # many GL, 1 external
+        "adj_pairs": params["n_key_mismatched"],
+    }
 
-def money(cents):
-    """Integer cents -> dollar amount, so split parts sum back to the total."""
-    return round(cents / 100.0, 2)
 
-def split_cents(total, k):
-    """Split an integer-cents total into k near-equal integer-cents parts."""
-    base = total // k
-    parts = [base] * k
-    parts[-1] += total - base * k
-    return parts
+def generate_batch(params, seed, counters):
+    """Generate one batch of GL and external-system lines.
 
-def gl_line(recon_key, amount, account, description=None):
-    global gl_seq
-    gl_seq += 1
-    return (recon_key, f"GL-{gl_seq:06d}", account, rng.choice(DEPARTMENTS),
-            description or f"GL entry for {rng.choice(VENDORS)}", amount, random_date())
+    `seed` makes the batch deterministic; `counters` (key_seq, gl_seq, ext_seq,
+    adj_seq) continue the recon-key and line-ref numbering so every batch uses
+    fresh keys and never lands inside an already-matched group. Returns
+    (gl_rows, ext_rows, counters, expectations).
+    """
+    rng = random.Random(seed)
+    key_seq, gl_seq, ext_seq, adj_seq = counters
+    gl_rows, ext_rows = [], []
 
-def ext_line(recon_key, line_ref, amount, description=None):
-    return (recon_key, line_ref, rng.choice(PROCESSORS),
-            description or f"Processor settlement {rng.choice(VENDORS)}", amount, random_date())
+    def new_recon_key():
+        nonlocal key_seq
+        key_seq += 1
+        return f"RK-{key_seq:06d}"
 
-# 1) Ordinary 1:1 groups
-for _ in range(PARAMS["n_base_one_to_one"]):
-    key = new_recon_key()
-    cents = rng.randint(2000, 500000)
-    gl_rows.append(gl_line(key, money(cents), rng.choice(GL_ACCOUNTS)))
-    ext_seq += 1
-    ext_rows.append(ext_line(key, f"EX-{ext_seq:06d}", money(cents)))
+    def random_date():
+        return date.today() - timedelta(days=rng.randint(1, 365))
 
-# 2) Amount mismatches: external total differs from the GL line
-for _ in range(PARAMS["n_amount_mismatch"]):
-    key = new_recon_key()
-    cents = rng.randint(2000, 500000)
-    gl_rows.append(gl_line(key, money(cents), rng.choice(GL_ACCOUNTS)))
-    ext_seq += 1
-    delta = rng.choice([-1, 1]) * rng.randint(50, 5000)
-    ext_rows.append(ext_line(key, f"EX-{ext_seq:06d}", money(cents + delta)))
+    def money(cents):
+        """Integer cents -> dollar amount, so split parts sum back to the total."""
+        return round(cents / 100.0, 2)
 
-# 3) GL-only groups (missing on the external side)
-for _ in range(PARAMS["n_missing_in_external"]):
-    key = new_recon_key()
-    cents = rng.randint(2000, 500000)
-    gl_rows.append(gl_line(key, money(cents), rng.choice(GL_ACCOUNTS)))
+    def split_cents(total, k):
+        """Split an integer-cents total into k near-equal integer-cents parts."""
+        base = total // k
+        parts = [base] * k
+        parts[-1] += total - base * k
+        return parts
 
-# 4) External-only groups (missing in the GL): processor fees, chargebacks
-for _ in range(PARAMS["n_missing_in_gl"]):
-    key = new_recon_key()
-    cents = rng.randint(1500, 40000)
-    ext_seq += 1
-    ext_rows.append(ext_line(key, f"EX-{ext_seq:06d}", money(cents)))
+    def gl_line(recon_key, amount, account, description=None):
+        nonlocal gl_seq
+        gl_seq += 1
+        return (recon_key, f"GL-{gl_seq:06d}", account, rng.choice(DEPARTMENTS),
+                description or f"GL entry for {rng.choice(VENDORS)}", amount, random_date())
 
-# 5) Duplicated settlements: the processor settles the same charge twice
-#    (two distinct settlement lines, equal amounts, one GL booking)
-for _ in range(PARAMS["n_duplicate_in_external"]):
-    key = new_recon_key()
-    cents = rng.randint(2000, 500000)
-    gl_rows.append(gl_line(key, money(cents), rng.choice(GL_ACCOUNTS)))
-    for _dup in range(2):
+    def ext_line(recon_key, line_ref, amount, description=None):
+        return (recon_key, line_ref, rng.choice(PROCESSORS),
+                description or f"Processor settlement {rng.choice(VENDORS)}", amount, random_date())
+
+    # 1) Ordinary 1:1 groups
+    for _ in range(params["n_base_one_to_one"]):
+        key = new_recon_key()
+        cents = rng.randint(2000, 500000)
+        gl_rows.append(gl_line(key, money(cents), rng.choice(GL_ACCOUNTS)))
         ext_seq += 1
-        ext_rows.append(ext_line(key, f"EX-{ext_seq:06d}", money(cents),
-                                  description="Duplicated settlement"))
+        ext_rows.append(ext_line(key, f"EX-{ext_seq:06d}", money(cents)))
 
-# 6) Many-to-one: one GL line settled by 2-4 external installments (sums equal)
-for _ in range(PARAMS["n_installments"]):
-    key = new_recon_key()
-    cents = rng.randint(20000, 500000)
-    gl_rows.append(gl_line(key, money(cents), rng.choice(GL_ACCOUNTS)))
-    for part in split_cents(cents, rng.randint(2, 4)):
+    # 2) Amount mismatches: external total differs from the GL line
+    for _ in range(params["n_amount_mismatch"]):
+        key = new_recon_key()
+        cents = rng.randint(2000, 500000)
+        gl_rows.append(gl_line(key, money(cents), rng.choice(GL_ACCOUNTS)))
         ext_seq += 1
-        ext_rows.append(ext_line(key, f"EX-{ext_seq:06d}", money(part)))
+        delta = rng.choice([-1, 1]) * rng.randint(50, 5000)
+        ext_rows.append(ext_line(key, f"EX-{ext_seq:06d}", money(cents + delta)))
 
-# 7) Many-to-one the other way: 2-3 GL lines (charge split across accounts) settle one external line
-for _ in range(PARAMS["n_split_charges"]):
-    key = new_recon_key()
-    cents = rng.randint(20000, 500000)
-    k = rng.randint(2, 3)
-    accounts = rng.sample(GL_ACCOUNTS, k)
-    for account, part in zip(accounts, split_cents(cents, k)):
-        gl_rows.append(gl_line(key, money(part), account))
-    ext_seq += 1
-    ext_rows.append(ext_line(key, f"EX-{ext_seq:06d}", money(cents)))
+    # 3) GL-only groups (missing on the external side)
+    for _ in range(params["n_missing_in_external"]):
+        key = new_recon_key()
+        cents = rng.randint(2000, 500000)
+        gl_rows.append(gl_line(key, money(cents), rng.choice(GL_ACCOUNTS)))
 
-# 8) Corrected groups: the GL posted the wrong amount, then a journal
-#    correction was made IN THE GL (a separate negative line) so the group
-#    ties out — the match engine settles these automatically.
-for _ in range(PARAMS["n_corrected_groups"]):
-    key = new_recon_key()
-    total = rng.randint(20000, 500000)
-    delta = rng.randint(1, 5000)
-    gl_rows.append(gl_line(key, money(total + delta), rng.choice(GL_ACCOUNTS)))
-    gl_rows.append(gl_line(key, money(-delta), "4100-Services",
-                           description=f"Journal correction for {key}"))
-    ext_seq += 1
-    ext_rows.append(ext_line(key, f"EX-{ext_seq:06d}", money(total)))
+    # 4) External-only groups (missing in the GL): processor fees, chargebacks
+    for _ in range(params["n_missing_in_gl"]):
+        key = new_recon_key()
+        cents = rng.randint(1500, 40000)
+        ext_seq += 1
+        ext_rows.append(ext_line(key, f"EX-{ext_seq:06d}", money(cents)))
 
-# 9) Key-mismatched adjustment pairs: posted on both systems with equal
-#    amounts but DIFFERENT recon keys per side, so the match engine can never
-#    pair them — only a human can, in the app's two-table matcher.
-for j in range(PARAMS["n_manual_adjustments"]):
-    gl_key = f"ADJ-GL-{j + 1:04d}"
-    ext_key = f"ADJ-EXT-{j + 1:04d}"
-    cents = rng.randint(2000, 50000)
-    gl_rows.append(gl_line(gl_key, money(cents), "4100-Services",
-                           description="Manual adjustment"))
-    ext_seq += 1
-    ext_rows.append(ext_line(ext_key, f"EX-{ext_seq:06d}", money(cents),
-                             description="Manual adjustment"))
+    # 5) Duplicated settlements: the processor settles the same charge twice
+    #    (two distinct settlement lines, equal amounts, one GL booking)
+    for _ in range(params["n_duplicate_in_external"]):
+        key = new_recon_key()
+        cents = rng.randint(2000, 500000)
+        gl_rows.append(gl_line(key, money(cents), rng.choice(GL_ACCOUNTS)))
+        for _dup in range(2):
+            ext_seq += 1
+            ext_rows.append(ext_line(key, f"EX-{ext_seq:06d}", money(cents),
+                                      description="Duplicated settlement"))
 
-print(f"GL lines: {len(gl_rows)} | External lines: {len(ext_rows)} | "
-      f"Recon groups: {key_seq + 2 * PARAMS['n_manual_adjustments']}")
+    # 6) Many-to-one: one GL line settled by 2-4 external installments (sums equal)
+    for _ in range(params["n_installments"]):
+        key = new_recon_key()
+        cents = rng.randint(20000, 500000)
+        gl_rows.append(gl_line(key, money(cents), rng.choice(GL_ACCOUNTS)))
+        for part in split_cents(cents, rng.randint(2, 4)):
+            ext_seq += 1
+            ext_rows.append(ext_line(key, f"EX-{ext_seq:06d}", money(part)))
+
+    # 7) Many-to-one the other way: 2-3 GL lines (charge split across accounts) settle one external line
+    for _ in range(params["n_split_charges"]):
+        key = new_recon_key()
+        cents = rng.randint(20000, 500000)
+        k = rng.randint(2, 3)
+        accounts = rng.sample(GL_ACCOUNTS, k)
+        for account, part in zip(accounts, split_cents(cents, k)):
+            gl_rows.append(gl_line(key, money(part), account))
+        ext_seq += 1
+        ext_rows.append(ext_line(key, f"EX-{ext_seq:06d}", money(cents)))
+
+    # 8) Corrected groups: the GL posted the wrong amount, then a journal
+    #    correction was made IN THE GL (a separate negative line) so the group
+    #    ties out — the match engine settles these automatically.
+    for _ in range(params["n_corrected_groups"]):
+        key = new_recon_key()
+        total = rng.randint(20000, 500000)
+        delta = rng.randint(1, 5000)
+        gl_rows.append(gl_line(key, money(total + delta), rng.choice(GL_ACCOUNTS)))
+        gl_rows.append(gl_line(key, money(-delta), "4100-Services",
+                               description=f"Journal correction for {key}"))
+        ext_seq += 1
+        ext_rows.append(ext_line(key, f"EX-{ext_seq:06d}", money(total)))
+
+    # 9) Key-mismatched adjustment pairs: posted on both systems with equal
+    #    amounts but DIFFERENT recon keys per side, so the match engine can never
+    #    pair them — only a human can, in the app's two-table matcher.
+    for _ in range(params["n_key_mismatched"]):
+        adj_seq += 1
+        gl_key = f"ADJ-GL-{adj_seq:04d}"
+        ext_key = f"ADJ-EXT-{adj_seq:04d}"
+        cents = rng.randint(2000, 50000)
+        gl_rows.append(gl_line(gl_key, money(cents), "4100-Services",
+                               description="Manual adjustment"))
+        ext_seq += 1
+        ext_rows.append(ext_line(ext_key, f"EX-{ext_seq:06d}", money(cents),
+                                 description="Manual adjustment"))
+
+    return gl_rows, ext_rows, (key_seq, gl_seq, ext_seq, adj_seq), batch_expectations(params, gl_rows, ext_rows)
 
 # COMMAND ----------
 
-# DBTITLE 1,Write source tables to Unity Catalog
-gl_schema = "recon_key STRING, line_ref STRING, gl_account STRING, department STRING, description STRING, amount DOUBLE, entry_date DATE"
-ext_schema = "recon_key STRING, line_ref STRING, processor STRING, description STRING, amount DOUBLE, settled_date DATE"
+# DBTITLE 1,Reset — rebuild the backlog
+# RESET — drop ALL demo data (source tables, automatic AND manual matches, the
+# summary view and the batch control table) and rebuild a fresh backlog.
+# The data lifecycle is controlled only from this notebook; the app only reconciles.
+def _drop(name):
+    for ddl in (f"DROP TABLE IF EXISTS {SCHEMA}.{name}", f"DROP VIEW IF EXISTS {SCHEMA}.{name}"):
+        try:
+            spark.sql(ddl)
+        except Exception:
+            pass  # object is of the other kind (table vs view) or already gone
 
-gl_df = spark.createDataFrame(gl_rows, gl_schema)
-ext_df = spark.createDataFrame(ext_rows, ext_schema)
+for obj in ("gl_ledger", "external_system", "recon_matches", "recon_summary", "batch_expectations"):
+    _drop(obj)
+print("Dropped all recon_demo data (manual matches included)")
 
-gl_df.write.mode("overwrite").option("overwriteSchema", "true").saveAsTable("workspace.recon_demo.gl_ledger")
-ext_df.write.mode("overwrite").option("overwriteSchema", "true").saveAsTable("workspace.recon_demo.external_system")
+spark.sql(f"CREATE SCHEMA IF NOT EXISTS {SCHEMA}")
 
-print("Wrote workspace.recon_demo.gl_ledger and workspace.recon_demo.external_system")
+gl_rows, ext_rows, counters, exp = generate_batch(PARAMS, SEED, (0, 0, 0, 0))
+
+spark.createDataFrame(gl_rows, GL_SCHEMA_DDL).write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(f"{SCHEMA}.gl_ledger")
+spark.createDataFrame(ext_rows, EXT_SCHEMA_DDL).write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(f"{SCHEMA}.external_system")
+
+row = (0, exp["gl_lines"], exp["ext_lines"], exp["auto_groups"], exp["open_gl"], exp["open_ext"],
+       exp["m2o_gl_one"], exp["m2o_gl_many"], exp["adj_pairs"], datetime.now())
+spark.createDataFrame([row], BATCH_EXP_DDL).write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(f"{SCHEMA}.batch_expectations")
+
+print(f"Backlog (batch 0) written: {exp['gl_lines']} GL lines, {exp['ext_lines']} external lines")
+print("Run the reconciliation (notebook or the app's Run button) to match the backlog")
+
+# COMMAND ----------
+
+# DBTITLE 1,Append — add a new batch
+# APPEND — add a new numbered batch of transactions to both source tables.
+# Every run adds a fresh batch (no replace semantics); all existing data,
+# automatic matches and manual matches are retained. Seed = SEED + batch_no,
+# so each batch's content is deterministic and reproducible.
+def _max_counter(sql):
+    return int(spark.sql(sql).collect()[0]["n"] or 0)
+
+assert spark.catalog.tableExists(f"{SCHEMA}.gl_ledger"), "No backlog — run the Reset cell first"
+
+batch_no = _max_counter(f"SELECT MAX(batch_no) AS n FROM {SCHEMA}.batch_expectations") + 1
+
+# Continue numbering from what is already in the tables (fresh keys, no reuse)
+key_seq = _max_counter(
+    f"SELECT MAX(CAST(regexp_replace(recon_key, '^RK-', '') AS INT)) AS n FROM "
+    f"(SELECT recon_key FROM {SCHEMA}.gl_ledger UNION ALL SELECT recon_key FROM {SCHEMA}.external_system) "
+    f"WHERE recon_key LIKE 'RK-%'")
+gl_seq = _max_counter(f"SELECT MAX(CAST(regexp_replace(line_ref, '^GL-', '') AS INT)) AS n FROM {SCHEMA}.gl_ledger")
+ext_seq = _max_counter(f"SELECT MAX(CAST(regexp_replace(line_ref, '^EX-', '') AS INT)) AS n FROM {SCHEMA}.external_system")
+adj_seq = _max_counter(f"SELECT MAX(CAST(regexp_replace(recon_key, '^ADJ-GL-', '') AS INT)) AS n FROM {SCHEMA}.gl_ledger WHERE recon_key LIKE 'ADJ-GL-%'")
+
+gl_rows, ext_rows, counters, exp = generate_batch(APPEND_PARAMS, SEED + batch_no, (key_seq, gl_seq, ext_seq, adj_seq))
+
+spark.createDataFrame(gl_rows, GL_SCHEMA_DDL).write.mode("append").saveAsTable(f"{SCHEMA}.gl_ledger")
+spark.createDataFrame(ext_rows, EXT_SCHEMA_DDL).write.mode("append").saveAsTable(f"{SCHEMA}.external_system")
+
+row = (batch_no, exp["gl_lines"], exp["ext_lines"], exp["auto_groups"], exp["open_gl"], exp["open_ext"],
+       exp["m2o_gl_one"], exp["m2o_gl_many"], exp["adj_pairs"], datetime.now())
+spark.createDataFrame([row], BATCH_EXP_DDL).write.mode("append").saveAsTable(f"{SCHEMA}.batch_expectations")
+
+print(f"Appended batch {batch_no}: {exp['gl_lines']} GL lines, {exp['ext_lines']} external lines")
+print("Run the reconciliation (notebook or the app's Run button) to match the new batch")
+display(spark.table(f"{SCHEMA}.batch_expectations"))
 
 # COMMAND ----------
 
 # DBTITLE 1,Verify written data
-gl_written = spark.table("workspace.recon_demo.gl_ledger").count()
-ext_written = spark.table("workspace.recon_demo.external_system").count()
-print(f"gl_ledger rows:        {gl_written} (expected {len(gl_rows)})")
-print(f"external_system rows: {ext_written} (expected {len(ext_rows)})")
-assert gl_written == len(gl_rows) and ext_written == len(ext_rows), "Row counts do not match what was generated"
+# Verify the source tables against the accumulated batch control table
+exp_rows = spark.table(f"{SCHEMA}.batch_expectations").orderBy("batch_no").collect()
+assert exp_rows, "No batches recorded — run the Reset cell first"
 
-# Expected state after the AUTOMATIC reconciliation (recon_query.sql):
-# clean groups whose totals tie are auto-matched
-expected = {
-    "auto_matched_groups": (PARAMS["n_base_one_to_one"] + PARAMS["n_installments"]
-                            + PARAMS["n_split_charges"]
-                            + PARAMS["n_corrected_groups"]),  # corrected groups tie out and auto-match
-    "open_gl_lines": (
-        PARAMS["n_amount_mismatch"]              # GL lines of mismatch groups
-        + PARAMS["n_missing_in_external"]        # GL-only groups
-        + PARAMS["n_duplicate_in_external"]      # one GL booking per duplicated settlement
-        + PARAMS["n_manual_adjustments"]         # key-mismatched GL adjustment lines
-    ),
-    "open_external_lines": (
-        PARAMS["n_amount_mismatch"]
-        + PARAMS["n_missing_in_gl"]
-        + 2 * PARAMS["n_duplicate_in_external"]  # both duplicate settlement lines
-        + PARAMS["n_manual_adjustments"]         # key-mismatched external adjustment lines
-    ),
-}
-display(expected)
-display(spark.table("workspace.recon_demo.gl_ledger").limit(5))
+cols = ("gl_lines", "ext_lines", "auto_groups", "open_gl", "open_ext", "m2o_gl_one", "m2o_gl_many", "adj_pairs")
+tot = {c: sum(r[c] for r in exp_rows) for c in cols}
+
+gl_count = spark.table(f"{SCHEMA}.gl_ledger").count()
+ext_count = spark.table(f"{SCHEMA}.external_system").count()
+print(f"gl_ledger rows:        {gl_count} (expected {tot['gl_lines']})")
+print(f"external_system rows: {ext_count} (expected {tot['ext_lines']})")
+assert gl_count == tot["gl_lines"] and ext_count == tot["ext_lines"], "Row counts do not match accumulated batches"
+
+# Appended numbering must never collide: line refs unique per side
+for table in ("gl_ledger", "external_system"):
+    dupes = spark.sql(
+        f"SELECT count(*) AS c FROM (SELECT line_ref FROM {SCHEMA}.{table} "
+        f"GROUP BY line_ref HAVING count(*) > 1)"
+    ).collect()[0]["c"]
+    assert dupes == 0, f"Duplicate line_ref values in {table}"
+print("Line refs unique per side — batch numbering never collides")
+
+# Expected state after the NEXT automatic reconciliation (recon_query.sql)
+print(f"Batches: {len(exp_rows)} | Expected after next run: auto-matched groups {tot['auto_groups']}, "
+      f"open GL lines {tot['open_gl']}, open external lines {tot['open_ext']}")
+display(spark.table(f"{SCHEMA}.batch_expectations"))
