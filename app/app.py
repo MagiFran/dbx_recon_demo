@@ -1,12 +1,14 @@
 """Streamlit app for the GL vs external-system reconciliation demo.
 
-Reads the reconciliation results from workspace.recon_demo and offers:
-  - KPI overview from recon_summary
-  - Exception browser with filters (class, key search, minimum amount delta)
-  - Many-to-one view: matched groups where the number of lines differs per side,
-    in both directions (1 GL line <-> N external lines, N GL lines <-> 1 external line)
+Match-based reconciliation over workspace.recon_demo:
+  - KPI overview from recon_summary (automatic/manual matches, open lines)
+  - Workbench: every open (unmatched) line on either side, with filters
+  - Manual match: pair open GL and external lines; the app enforces that the
+    two selections tie out exactly before a match can be created
+  - Matches browser and many-to-one view
   - Run-reconciliation button that re-executes app/recon_query.sql verbatim
     (the same SQL the reconciliation notebook runs) via the Databricks SDK.
+    Automatic matches are recomputed; manual matches are preserved.
 """
 
 import time
@@ -83,34 +85,69 @@ def load_recon_statements() -> list[str]:
 @st.cache_data(ttl=60)
 def get_summary() -> pd.DataFrame:
     return execute(
-        f"SELECT recon_class, group_count, gl_amount_total, ext_amount_total, run_ts "
-        f"FROM {SCHEMA}.recon_summary ORDER BY group_count DESC",
+        f"SELECT bucket, item_count, amount_total, run_ts "
+        f"FROM {SCHEMA}.recon_summary",
         row_limit=1000,
     )
 
 
 @st.cache_data(ttl=60)
-def get_exceptions() -> pd.DataFrame:
+def get_open_items() -> pd.DataFrame:
+    df = execute(
+        f"SELECT side, line_ref, recon_key, amount, description, requires_manual FROM ("
+        f"  SELECT 'gl' AS side, line_ref, recon_key, amount, description, requires_manual"
+        f"  FROM {SCHEMA}.gl_ledger"
+        f"  WHERE NOT EXISTS (SELECT 1 FROM {SCHEMA}.recon_matches m"
+        f"                    WHERE m.side = 'gl' AND m.line_ref = gl_ledger.line_ref)"
+        f"  UNION ALL"
+        f"  SELECT 'external', line_ref, recon_key, amount, description, requires_manual"
+        f"  FROM {SCHEMA}.external_system"
+        f"  WHERE NOT EXISTS (SELECT 1 FROM {SCHEMA}.recon_matches m"
+        f"                    WHERE m.side = 'external' AND m.line_ref = external_system.line_ref)"
+        f") ORDER BY recon_key, side, line_ref",
+        row_limit=100000,
+    )
+    # The statement API returns booleans as strings; normalize for filtering
+    if not df.empty:
+        df["requires_manual"] = (
+            df["requires_manual"].fillna("false").astype(str).str.lower().isin(["true", "t", "1"])
+        )
+    return df
+
+
+@st.cache_data(ttl=60)
+def get_matches() -> pd.DataFrame:
     return execute(
-        f"SELECT recon_key, recon_class, gl_line_count, ext_line_count, "
-        f"gl_amount, ext_amount, amount_delta FROM {SCHEMA}.recon_exceptions",
+        f"SELECT match_id, MAX(match_type) AS match_type, MAX(recon_key) AS recon_key, "
+        f"       COUNT(CASE WHEN side = 'gl' THEN 1 END) AS gl_lines, "
+        f"       COUNT(CASE WHEN side = 'external' THEN 1 END) AS external_lines, "
+        f"       ROUND(SUM(CASE WHEN side = 'gl' THEN amount END), 2) AS gl_amount, "
+        f"       ROUND(SUM(CASE WHEN side = 'external' THEN amount END), 2) AS ext_amount, "
+        f"       MAX(matched_by) AS matched_by "
+        f"FROM {SCHEMA}.recon_matches GROUP BY match_id ORDER BY match_id",
         row_limit=100000,
     )
 
 
+@st.cache_resource
+def get_current_user() -> str:
+    """Who creates manual matches (the app principal when no user context is available)."""
+    try:
+        return get_client().current_user.me().user_name or "unknown"
+    except Exception:  # noqa: BLE001 - identity is informational only
+        return "unknown"
+
+
 @st.cache_data(ttl=60)
 def get_many_to_one() -> pd.DataFrame:
-    df = execute(
-        f"SELECT recon_key, gl_line_count, ext_line_count, gl_amount, ext_amount "
-        f"FROM {SCHEMA}.recon_exceptions "
-        f"WHERE recon_class = 'matched' AND gl_line_count <> ext_line_count "
-        f"ORDER BY recon_key",
-        row_limit=10000,
-    )
+    matches = get_matches()
+    df = matches[
+        (matches["match_type"] == "automatic") & (matches["gl_lines"] != matches["external_lines"])
+    ].copy()
     if not df.empty:
         df["direction"] = df.apply(
             lambda r: "1 GL line ↔ N external installments"
-            if r["gl_line_count"] == 1
+            if r["gl_lines"] == 1
             else "N GL lines (split charge) ↔ 1 external line",
             axis=1,
         )
@@ -119,14 +156,15 @@ def get_many_to_one() -> pd.DataFrame:
 
 st.title("🧾 GL vs External System Reconciliation")
 st.caption(
-    "Synthetic demo in `workspace.recon_demo`: a general ledger reconciled against an "
-    "external payment-processor feed at `recon_key` group grain. Source data is "
+    "Synthetic demo in `workspace.recon_demo`: a general ledger matched against an "
+    "external payment-processor feed. Clean groups tie out automatically; corrections "
+    "and adjustments stay open until a human matches them in the app. Source data is "
     "(re)generated by the *Reconciliation Demo - Data Generation* notebook."
 )
 
 with st.sidebar:
     st.header("Controls")
-    if st.button("▶ Run reconciliation", type="primary", help="Re-runs app/recon_query.sql (the same SQL as the reconciliation notebook)"):
+    if st.button("▶ Run reconciliation", type="primary", help="Re-runs app/recon_query.sql: automatic matching only, manual matches are preserved"):
         with st.spinner("Running reconciliation..."):
             try:
                 for statement in load_recon_statements():
@@ -139,7 +177,7 @@ with st.sidebar:
     st.divider()
     st.markdown(
         "**Repo:** `dbx_recon_demo`  \n"
-        "**Tables:** `gl_ledger`, `external_system`, `recon_exceptions`, `recon_summary`"
+        "**Tables:** `gl_ledger`, `external_system`, `recon_matches`, `recon_summary`"
     )
 
 try:
@@ -156,59 +194,147 @@ except Exception as exc:  # noqa: BLE001
     st.stop()
 
 # --- KPI overview -----------------------------------------------------------
-by_class = summary.set_index("recon_class")
-total_groups = int(summary["group_count"].sum())
-matched_groups = int(by_class.loc["matched", "group_count"]) if "matched" in by_class.index else 0
-exception_groups = total_groups - matched_groups
-net_delta = float(
-    summary["gl_amount_total"].fillna(0).sum() - summary["ext_amount_total"].fillna(0).sum()
-)
+by_bucket = summary.set_index("bucket")
+
+
+def _bucket_count(bucket: str) -> int:
+    return int(by_bucket.loc[bucket, "item_count"]) if bucket in by_bucket.index else 0
+
+
+auto_matches = _bucket_count("automatic_matches")
+manual_matches = _bucket_count("manual_matches")
+open_gl_lines = _bucket_count("open_gl_lines")
+open_external_lines = _bucket_count("open_external_lines")
 
 c1, c2, c3, c4 = st.columns(4)
-c1.metric("Recon groups", f"{total_groups:,}")
-c2.metric("Matched", f"{matched_groups:,}", f"{matched_groups / total_groups:.1%} match rate")
-c3.metric("Exceptions", f"{exception_groups:,}")
-c4.metric("Net GL − External", f"{net_delta:,.2f}")
+c1.metric("Automatic matches", f"{auto_matches:,}")
+c2.metric("Manual matches", f"{manual_matches:,}")
+c3.metric("Open GL lines", f"{open_gl_lines:,}")
+c4.metric("Open external lines", f"{open_external_lines:,}")
 
-exceptions = get_exceptions()
+open_items = get_open_items()
+matches = get_matches()
 m2o = get_many_to_one()
 
-tab_exceptions, tab_m2o, tab_summary = st.tabs(["🔍 Exceptions", "🔀 Many-to-one view", "📊 Summary"])
+tab_workbench, tab_manual, tab_matches, tab_m2o, tab_summary = st.tabs(
+    ["🧰 Workbench", "🤝 Manual match", "✅ Matches", "🔀 Many-to-one view", "📊 Summary"]
+)
 
-with tab_exceptions:
-    exc_only = exceptions[exceptions["recon_class"] != "matched"]
-    f1, f2, f3 = st.columns(3)
+with tab_workbench:
+    st.markdown(
+        "Open items — source lines with no match yet. Corrections and adjustments are made "
+        "in the source systems (the GL or the external feed), never here; once the underlying "
+        "data is right, the lines can be paired in **Manual match**."
+    )
+    f1, f2, f3, f4 = st.columns(4)
     with f1:
-        class_options = sorted(exc_only["recon_class"].unique().tolist())
-        selected_classes = st.multiselect("Exception class", class_options, default=class_options)
+        side_options = sorted(open_items["side"].unique().tolist())
+        selected_sides = st.multiselect("Side", side_options, default=side_options, key="wb_side")
     with f2:
-        key_contains = st.text_input("recon_key contains", "")
+        key_contains = st.text_input("recon_key contains", "", key="wb_key")
     with f3:
-        min_delta = st.number_input("Min |amount delta| ($)", 0.0, step=10.0, value=0.0)
+        flag_only = st.checkbox("Only manual-flagged lines", value=False, key="wb_flag")
+    with f4:
+        min_amount = st.number_input("Min |amount| ($)", 0.0, step=10.0, value=0.0, key="wb_amt")
 
-    filtered = exc_only[exc_only["recon_class"].isin(selected_classes)]
+    filtered = open_items[open_items["side"].isin(selected_sides)]
     if key_contains:
         filtered = filtered[filtered["recon_key"].str.contains(key_contains, case=False)]
-    filtered = filtered[filtered["amount_delta"].abs() >= min_delta]
+    if flag_only:
+        filtered = filtered[filtered["requires_manual"]]
+    filtered = filtered[filtered["amount"].abs() >= min_amount]
 
-    st.markdown(f"**{len(filtered):,} exception groups**")
+    st.markdown(f"**{len(filtered):,} open lines**")
     st.dataframe(
-        filtered.sort_values("recon_key"),
+        filtered.sort_values(["recon_key", "side"]),
+        use_container_width=True,
+        column_config={"amount": st.column_config.NumberColumn(format="%,.2f")},
+    )
+
+with tab_manual:
+    st.markdown(
+        "Create a manual match by pairing open GL lines with open external lines. "
+        "**The app enforces amounts**: a match can only be created when the two selections "
+        "tie out to the cent. If they do not, the GL (or the feed) must be corrected first — "
+        "corrections are not made in this app."
+    )
+    gl_open = open_items[open_items["side"] == "gl"]
+    ext_open = open_items[open_items["side"] == "external"]
+    if gl_open.empty or ext_open.empty:
+        st.info("Nothing to match: open lines must exist on both sides.")
+    else:
+        gl_options = {
+            f"{r.line_ref} — ${r.amount:,.2f} ({r.recon_key})": (r.line_ref, r.recon_key, r.amount)
+            for r in gl_open.itertuples()
+        }
+        ext_options = {
+            f"{r.line_ref} — ${r.amount:,.2f} ({r.recon_key})": (r.line_ref, r.recon_key, r.amount)
+            for r in ext_open.itertuples()
+        }
+        gl_sel = st.multiselect("GL lines", sorted(gl_options), key="mm_gl")
+        ext_sel = st.multiselect("External lines", sorted(ext_options), key="mm_ext")
+        gl_sum = round(sum(gl_options[l][2] for l in gl_sel), 2)
+        ext_sum = round(sum(ext_options[l][2] for l in ext_sel), 2)
+
+        c1, c2, c3 = st.columns(3)
+        c1.metric("GL total", f"{gl_sum:,.2f}")
+        c2.metric("External total", f"{ext_sum:,.2f}")
+        c3.metric("Difference", f"{gl_sum - ext_sum:,.2f}")
+
+        amounts_tie = bool(gl_sel) and bool(ext_sel) and gl_sum == ext_sum
+        if (gl_sel or ext_sel) and not amounts_tie:
+            st.error(
+                "Amounts do not tie out — a manual match requires equal totals. "
+                "Correct the source data first, then match here."
+            )
+        if st.button("🤝 Create manual match", type="primary", disabled=not amounts_tie):
+            match_id = f"M-{time.strftime('%Y%m%d%H%M%S')}"
+            recon_key = gl_options[gl_sel[0]][1]
+            matched_by = get_current_user()
+            values = []
+            for label in gl_sel:
+                line_ref, _key, amount = gl_options[label]
+                values.append(
+                    f"('{match_id}', '{recon_key}', 'manual', 'gl', '{line_ref}', {amount}, "
+                    f"'{matched_by}', current_timestamp())"
+                )
+            for label in ext_sel:
+                line_ref, _key, amount = ext_options[label]
+                values.append(
+                    f"('{match_id}', '{recon_key}', 'manual', 'external', '{line_ref}', {amount}, "
+                    f"'{matched_by}', current_timestamp())"
+                )
+            insert = f"INSERT INTO {SCHEMA}.recon_matches VALUES {', '.join(values)}"
+            try:
+                with st.spinner("Creating manual match..."):
+                    execute(insert)
+                st.cache_data.clear()
+                st.success(f"Created manual match {match_id}")
+                st.rerun()
+            except Exception as exc:  # noqa: BLE001 - surfaced to the user in the UI
+                st.error(f"Creating the match failed: {exc}")
+
+with tab_matches:
+    type_options = sorted(matches["match_type"].unique().tolist())
+    selected_types = st.multiselect("Match type", type_options, default=type_options, key="mt_type")
+    filtered_matches = matches[matches["match_type"].isin(selected_types)]
+    st.markdown(f"**{len(filtered_matches):,} matches**")
+    st.dataframe(
+        filtered_matches,
         use_container_width=True,
         column_config={
             "gl_amount": st.column_config.NumberColumn(format="%,.2f"),
             "ext_amount": st.column_config.NumberColumn(format="%,.2f"),
-            "amount_delta": st.column_config.NumberColumn(format="%,.2f"),
         },
     )
 
 with tab_m2o:
     st.markdown(
-        "Matched groups where the line counts differ per side — a single GL line settled "
+        "Automatic matches where the line counts differ per side — a single GL line settled "
         "by several external installments, or one external charge split across several GL "
-        "accounts. The reconciliation compares **group totals**, so these match exactly."
+        "accounts. Match totals are compared, so these tie out exactly."
     )
-    st.markdown(f"**{len(m2o):,} many-to-one groups**")
+    st.markdown(f"**{len(m2o):,} many-to-one matches**")
     st.dataframe(
         m2o,
         use_container_width=True,

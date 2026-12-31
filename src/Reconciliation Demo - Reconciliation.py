@@ -2,7 +2,7 @@
 # MAGIC %md
 # MAGIC # Reconciliation Demo — Reconciliation
 # MAGIC
-# MAGIC Runs the shared reconciliation SQL (`app/recon_query.sql`) at group grain: each side is aggregated by `recon_key`, FULL OUTER JOINed, and every group classified as `matched`, `amount_mismatch`, `missing_in_external`, `missing_in_gl`, or `duplicate_in_external`. Writes `recon_exceptions` and `recon_summary` in `workspace.recon_demo`, then verifies the result against the known-by-construction discrepancy counts from the data-generation notebook. The Streamlit app re-runs the exact same SQL file on demand.
+# MAGIC Runs the shared match-engine SQL (`app/recon_query.sql`): every clean group whose GL and external totals tie is matched automatically — one `recon_matches` row per line, linked by `line_ref` primary keys, all lines of a group sharing a `match_id`. Groups containing lines flagged `requires_manual` (journal corrections, manual adjustments) and groups that do not tie out are left open for a human to match in the app. Manual matches are preserved across runs. Writes `recon_matches` and `recon_summary` in `workspace.recon_demo`, then verifies the result against the known-by-construction counts from the data-generation notebook. The Streamlit app re-runs the exact same SQL file on demand.
 
 # COMMAND ----------
 
@@ -16,6 +16,7 @@ RECON_SQL_PATH = Path("/Workspace/Users/margaret.francisco@gmail.com/dbx_recon_d
 text = RECON_SQL_PATH.read_text()
 lines = [ln for ln in text.splitlines() if not ln.strip().startswith("--")]
 statements = [s.strip() for s in "\n".join(lines).split(";") if s.strip()]
+assert len(statements) == 3, f"Expected 3 statements, found {len(statements)}"
 print(f"{RECON_SQL_PATH.name}: {len(statements)} statements")
 for i, s in enumerate(statements, 1):
     print(f"  {i}. {s.splitlines()[0]}")
@@ -23,6 +24,9 @@ for i, s in enumerate(statements, 1):
 # COMMAND ----------
 
 # DBTITLE 1,Execute reconciliation
+# The match-based model replaces the retired exception classification
+spark.sql("DROP TABLE IF EXISTS workspace.recon_demo.recon_exceptions")
+
 for stmt in statements:
     spark.sql(stmt)
     print(f"Executed: {stmt.splitlines()[0]}")
@@ -31,36 +35,64 @@ print("Reconciliation tables refreshed")
 # COMMAND ----------
 
 # DBTITLE 1,Verify against expected classification
-# Expected counts mirror PARAMS in 'Reconciliation Demo - Data Generation'
+import pyspark.sql.functions as F
+
+# Expected state mirrors PARAMS in 'Reconciliation Demo - Data Generation'
 expected = {
-    "matched": 4825,                    # 4800 base + 15 installment + 10 split-charge groups
-    "amount_mismatch": 20,
-    "missing_in_external": 30,
-    "missing_in_gl": 15,
-    "duplicate_in_external": 10,
-    "manual_review": 8,                  # 5 journal corrections + 3 manual adjustments (non-standard keys)
+    "automatic_matches": 4825,           # 4800 base + 15 installment + 10 split-charge groups
+    "manual_matches": 0,                 # none until a human matches in the app
+    "open_gl_lines": 73,
+    "open_external_lines": 63,
 }
 
 summary = spark.table("workspace.recon_demo.recon_summary")
-actual = {r["recon_class"]: r["group_count"] for r in summary.collect()}
-for cls, exp in expected.items():
-    act = actual.get(cls, 0)
-    assert act == exp, f"{cls}: expected {exp} groups, got {act}"
-print("All class counts match the injected discrepancies")
-display(summary.orderBy("recon_class"))
+actual = {r["bucket"]: r["item_count"] for r in summary.collect()}
+for bucket, exp in expected.items():
+    act = actual.get(bucket, 0)
+    assert act == exp, f"{bucket}: expected {exp}, got {act}"
+print("Match counts and open items match the injected discrepancies")
+display(summary.orderBy("bucket"))
 
-# Manual-review groups must be exactly the non-standard recon keys
-manual = spark.table("workspace.recon_demo.recon_exceptions").where("recon_class = 'manual_review'")
-assert manual.where("recon_key RLIKE '^RK-[0-9]{6}$'").count() == 0, "manual_review must only contain non-standard keys"
-display(manual.orderBy("recon_key"))
+matches = spark.table("workspace.recon_demo.recon_matches")
 
-# Many-to-one groups (both directions) must classify as matched with differing line counts
-m2o = spark.table("workspace.recon_demo.recon_exceptions").where(
-    "recon_class = 'matched' AND gl_line_count <> ext_line_count"
+# Amount enforcement: every match must tie out exactly between the two sides
+per_match = matches.groupBy("match_id", "match_type").agg(
+    F.round(F.sum(F.when(F.col("side") == "gl", F.col("amount"))), 2).alias("gl_amt"),
+    F.round(F.sum(F.when(F.col("side") == "external", F.col("amount"))), 2).alias("ext_amt"),
+    F.sum(F.when(F.col("side") == "gl", F.lit(1))).alias("gl_lines"),
+    F.sum(F.when(F.col("side") == "external", F.lit(1))).alias("ext_lines"),
 )
+unbalanced = per_match.where("gl_amt <> ext_amt")
+assert unbalanced.count() == 0, "Every match must have equal GL and external amounts"
+no_ext = per_match.where("ext_lines IS NULL OR gl_lines IS NULL").count()
+assert no_ext == 0, "Every match must have at least one line on each side"
+print(f"Amount enforcement verified: all {per_match.count()} matches tie out")
+
+# Many-to-one automatic matches (both directions)
+m2o = per_match.where("match_type = 'automatic' AND gl_lines <> ext_lines")
 m2o_count = m2o.count()
-print(f"Many-to-one matched groups: {m2o_count} (expect 25: 15 installments + 10 split charges)")
-assert m2o_count == 25, "Many-to-one groups did not all classify as matched"
-assert m2o.where("gl_line_count = 1 AND ext_line_count > 1").count() == 15, "Installment groups wrong"
-assert m2o.where("gl_line_count > 1 AND ext_line_count = 1").count() == 10, "Split-charge groups wrong"
-display(m2o.orderBy("recon_key").limit(10))
+print(f"Many-to-one automatic matches: {m2o_count} (expect 25: 15 installments + 10 split charges)")
+assert m2o_count == 25, "Many-to-one groups did not all match automatically"
+assert m2o.where("gl_lines = 1 AND ext_lines > 1").count() == 15, "Installment matches wrong"
+assert m2o.where("gl_lines > 1 AND ext_lines = 1").count() == 10, "Split-charge matches wrong"
+
+# Open items needing a human: corrections and adjustments must NOT be auto-matched
+corrected_adj_open = spark.sql("""
+    SELECT side, line_ref, recon_key, amount, description
+    FROM (
+      SELECT 'gl' AS side, line_ref, recon_key, amount, description
+      FROM workspace.recon_demo.gl_ledger
+      WHERE requires_manual
+        AND NOT EXISTS (SELECT 1 FROM workspace.recon_demo.recon_matches m
+                        WHERE m.side = 'gl' AND m.line_ref = gl_ledger.line_ref)
+      UNION ALL
+      SELECT 'external', line_ref, recon_key, amount, description
+      FROM workspace.recon_demo.external_system
+      WHERE requires_manual
+        AND NOT EXISTS (SELECT 1 FROM workspace.recon_demo.recon_matches m
+                        WHERE m.side = 'external' AND m.line_ref = external_system.line_ref)
+    )
+""")
+print(f"Manual-flagged lines left open for the app: {corrected_adj_open.count()} (expect 16: 5 corrected groups x 2 flagged lines + 3 adjustment pairs x 2)")
+assert corrected_adj_open.count() == 16, "All requires_manual lines must remain open"
+display(corrected_adj_open.orderBy("recon_key", "side"))
