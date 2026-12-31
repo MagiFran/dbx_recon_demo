@@ -9,6 +9,7 @@ Reads the reconciliation results from workspace.recon_demo and offers:
     (the same SQL the reconciliation notebook runs) via the Databricks SDK.
 """
 
+import time
 from pathlib import Path
 
 import pandas as pd
@@ -29,17 +30,29 @@ def get_client() -> WorkspaceClient:
     return WorkspaceClient()
 
 
+def _state_of(resp) -> str:
+    """The SDK returns an enum for status.state; normalize it to a plain string."""
+    state = resp.status.state
+    return state.value if hasattr(state, "value") else str(state)
+
+
 def execute(sql: str, row_limit: int | None = None) -> pd.DataFrame:
     """Run one SQL statement on the warehouse and return its result as a DataFrame."""
-    kwargs = {"statement": sql, "warehouse_id": WAREHOUSE_ID, "wait_timeout": "120s"}
+    kwargs = {"statement": sql, "warehouse_id": WAREHOUSE_ID, "wait_timeout": "50s"}
     if row_limit is not None:
         kwargs["row_limit"] = row_limit
-        kwargs["byte_limit"] = 100 * 1024 * 1024
+        kwargs["byte_limit"] = 25 * 1024 * 1024  # API maximum is 26,214,400 bytes
     resp = get_client().statement_execution.execute_statement(**kwargs)
-    if resp.status.state != "SUCCEEDED":
+    # The API waits at most 50s; if the warehouse is still starting or the
+    # query runs longer, poll until it finishes (bounded at 5 minutes).
+    deadline = time.time() + 300
+    while _state_of(resp) in ("PENDING", "RUNNING") and time.time() < deadline:
+        time.sleep(3)
+        resp = get_client().statement_execution.get_statement(resp.statement_id)
+    if _state_of(resp) != "SUCCEEDED":
         error = getattr(resp.status, "error", None)
         detail = error.message if error else "unknown error"
-        raise RuntimeError(f"Statement failed ({resp.status.state}): {detail}")
+        raise RuntimeError(f"Statement failed ({_state_of(resp)}): {detail}")
     if resp.result is None or not resp.result.data_array:
         return pd.DataFrame()
     columns = [c.name for c in resp.manifest.schema.columns]
