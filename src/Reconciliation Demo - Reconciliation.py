@@ -2,7 +2,7 @@
 # MAGIC %md
 # MAGIC # Reconciliation Demo — Reconciliation
 # MAGIC
-# MAGIC Runs the shared match-engine SQL (`app/recon_query.sql`): every clean group whose GL and external totals tie is matched automatically — one `recon_matches` row per line, linked by `line_ref` primary keys, all lines of a group sharing a `match_id`. Groups containing lines flagged `requires_manual` (journal corrections, manual adjustments) and groups that do not tie out are left open for a human to match in the app. Manual matches are preserved across runs. Writes `recon_matches` and `recon_summary` in `workspace.recon_demo`, then verifies the result against the known-by-construction counts from the data-generation notebook. The Streamlit app re-runs the exact same SQL file on demand.
+# MAGIC Runs the shared match-engine SQL (`app/recon_query.sql`): every group present on both sides whose GL and external totals tie exactly is matched automatically — one `recon_matches` row per line, linked by `line_ref` primary keys, all lines of a group sharing a `match_id`. Everything the engine cannot prove (mismatched amounts, one-sided entries, duplicated settlements, key-mismatched adjustment pairs) is left open for a human to match in the app; the source tables carry no flags. Manual matches are preserved across runs. Writes `recon_matches` and `recon_summary` in `workspace.recon_demo`, then verifies the result against the known-by-construction counts from the data-generation notebook. The Streamlit app re-runs the exact same SQL file on demand.
 
 # COMMAND ----------
 
@@ -39,10 +39,10 @@ import pyspark.sql.functions as F
 
 # Expected state mirrors PARAMS in 'Reconciliation Demo - Data Generation'
 expected = {
-    "automatic_matches": 4825,           # 4800 base + 15 installment + 10 split-charge groups
+    "automatic_matches": 4830,           # 4800 base + 15 installment + 10 split-charge + 5 journal-corrected groups
     "manual_matches": 0,                 # none until a human matches in the app
-    "open_gl_lines": 73,
-    "open_external_lines": 63,
+    "open_gl_lines": 63,                 # 20 mismatch + 30 GL-only + 10 duplicate + 3 key-mismatched adjustment
+    "open_external_lines": 58,           # 20 mismatch + 15 external-only + 20 duplicate + 3 key-mismatched adjustment
 }
 
 summary = spark.table("workspace.recon_demo.recon_summary")
@@ -71,28 +71,28 @@ print(f"Amount enforcement verified: all {per_match.count()} matches tie out")
 # Many-to-one automatic matches (both directions)
 m2o = per_match.where("match_type = 'automatic' AND gl_lines <> ext_lines")
 m2o_count = m2o.count()
-print(f"Many-to-one automatic matches: {m2o_count} (expect 25: 15 installments + 10 split charges)")
-assert m2o_count == 25, "Many-to-one groups did not all match automatically"
+print(f"Many-to-one automatic matches: {m2o_count} (expect 30: 15 installments + 10 split charges + 5 corrected groups)")
+assert m2o_count == 30, "Many-to-one groups did not all match automatically"
 assert m2o.where("gl_lines = 1 AND ext_lines > 1").count() == 15, "Installment matches wrong"
-assert m2o.where("gl_lines > 1 AND ext_lines = 1").count() == 10, "Split-charge matches wrong"
+assert m2o.where("gl_lines > 1 AND ext_lines = 1").count() == 15, "Split-charge + corrected matches wrong"
 
-# Open items needing a human: corrections and adjustments must NOT be auto-matched
-corrected_adj_open = spark.sql("""
-    SELECT side, line_ref, recon_key, amount, description
-    FROM (
-      SELECT 'gl' AS side, line_ref, recon_key, amount, description
-      FROM workspace.recon_demo.gl_ledger
-      WHERE requires_manual
-        AND NOT EXISTS (SELECT 1 FROM workspace.recon_demo.recon_matches m
-                        WHERE m.side = 'gl' AND m.line_ref = gl_ledger.line_ref)
-      UNION ALL
-      SELECT 'external', line_ref, recon_key, amount, description
-      FROM workspace.recon_demo.external_system
-      WHERE requires_manual
-        AND NOT EXISTS (SELECT 1 FROM workspace.recon_demo.recon_matches m
-                        WHERE m.side = 'external' AND m.line_ref = external_system.line_ref)
-    )
+# Key-mismatched adjustment pairs must stay open and be pairable by a human:
+# equal amounts, but GL and external sides carry different recon keys
+adj_open = spark.sql("""
+    SELECT 'gl' AS side, line_ref, recon_key, amount FROM workspace.recon_demo.gl_ledger
+    WHERE recon_key LIKE 'ADJ-GL-%'
+      AND NOT EXISTS (SELECT 1 FROM workspace.recon_demo.recon_matches m
+                      WHERE m.side = 'gl' AND m.line_ref = gl_ledger.line_ref)
+    UNION ALL
+    SELECT 'external', line_ref, recon_key, amount FROM workspace.recon_demo.external_system
+    WHERE recon_key LIKE 'ADJ-EXT-%'
+      AND NOT EXISTS (SELECT 1 FROM workspace.recon_demo.recon_matches m
+                      WHERE m.side = 'external' AND m.line_ref = external_system.line_ref)
 """)
-print(f"Manual-flagged lines left open for the app: {corrected_adj_open.count()} (expect 16: 5 corrected groups x 2 flagged lines + 3 adjustment pairs x 2)")
-assert corrected_adj_open.count() == 16, "All requires_manual lines must remain open"
-display(corrected_adj_open.orderBy("recon_key", "side"))
+print(f"Key-mismatched adjustment lines left open for the app: {adj_open.count()} (expect 6: 3 pairs x 2)")
+assert adj_open.count() == 6, "All key-mismatched adjustment lines must remain open"
+gl_adj = {r["amount"] for r in adj_open.where("side = 'gl'").collect()}
+ext_adj = {r["amount"] for r in adj_open.where("side = 'external'").collect()}
+assert gl_adj == ext_adj and len(gl_adj) == 3, "Adjustment amounts must pair up across sides"
+print(f"Adjustment pairs manually matchable: {sorted(gl_adj)}")
+display(adj_open.orderBy("amount", "side"))

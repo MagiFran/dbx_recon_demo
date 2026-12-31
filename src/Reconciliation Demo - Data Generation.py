@@ -6,7 +6,7 @@
 # MAGIC %md
 # MAGIC # Reconciliation Demo — Data Generation
 # MAGIC
-# MAGIC Seeded synthetic data for the GL vs external-system reconciliation demo: creates schema `workspace.recon_demo` and writes `gl_ledger` plus `external_system` with parameterized, known-by-construction discrepancies (amount mismatches, one-sided entries, duplicated settlements) and many-to-one groups in both directions. Lines flagged `requires_manual` (journal corrections, manual adjustments) are left for a human to match in the app. Fully rerunnable — each run regenerates both tables.
+# MAGIC Seeded synthetic data for the GL vs external-system reconciliation demo: creates schema `workspace.recon_demo` and writes `gl_ledger` plus `external_system` with parameterized, known-by-construction discrepancies — amount mismatches, one-sided entries, duplicated settlements, many-to-one groups in both directions, journal-corrected groups (which tie out and auto-match), and key-mismatched adjustment pairs that only a human can match in the app. Fully rerunnable — each run regenerates both tables.
 
 # COMMAND ----------
 
@@ -26,8 +26,8 @@ PARAMS = {
     "n_duplicate_in_external": 10,   # external side repeats a line_ref (true duplicate)
     "n_installments": 15,            # 1 GL line settled by 2-4 external lines
     "n_split_charges": 10,           # 2-3 GL lines (split across accounts) settle 1 external line
-    "n_corrected_groups": 5,         # GL posted wrong, then journal-corrected in the GL; human matches in app
-    "n_manual_adjustments": 3,       # adjustment lines on both systems; human matches in app
+    "n_corrected_groups": 5,         # GL posted wrong, then journal-corrected; group ties out and auto-matches
+    "n_manual_adjustments": 3,       # equal-amount pairs under different recon keys per side; human matches in app
 }
 print(PARAMS)
 
@@ -72,15 +72,15 @@ def split_cents(total, k):
     parts[-1] += total - base * k
     return parts
 
-def gl_line(recon_key, amount, account, requires_manual=False, description=None):
+def gl_line(recon_key, amount, account, description=None):
     global gl_seq
     gl_seq += 1
     return (recon_key, f"GL-{gl_seq:06d}", account, rng.choice(DEPARTMENTS),
-            description or f"GL entry for {rng.choice(VENDORS)}", amount, random_date(), requires_manual)
+            description or f"GL entry for {rng.choice(VENDORS)}", amount, random_date())
 
-def ext_line(recon_key, line_ref, amount, requires_manual=False, description=None):
+def ext_line(recon_key, line_ref, amount, description=None):
     return (recon_key, line_ref, rng.choice(PROCESSORS),
-            description or f"Processor settlement {rng.choice(VENDORS)}", amount, random_date(), requires_manual)
+            description or f"Processor settlement {rng.choice(VENDORS)}", amount, random_date())
 
 # 1) Ordinary 1:1 groups
 for _ in range(PARAMS["n_base_one_to_one"]):
@@ -145,38 +145,38 @@ for _ in range(PARAMS["n_split_charges"]):
 
 # 8) Corrected groups: the GL posted the wrong amount, then a journal
 #    correction was made IN THE GL (a separate negative line) so the group
-#    ties out. Flagged requires_manual so the match engine leaves them for a
-#    human to match in the app (corrections happen in the GL, not in the app).
+#    ties out — the match engine settles these automatically.
 for _ in range(PARAMS["n_corrected_groups"]):
     key = new_recon_key()
     total = rng.randint(20000, 500000)
     delta = rng.randint(1, 5000)
     gl_rows.append(gl_line(key, money(total + delta), rng.choice(GL_ACCOUNTS)))
-    gl_rows.append(gl_line(key, money(-delta), "4100-Services", requires_manual=True,
+    gl_rows.append(gl_line(key, money(-delta), "4100-Services",
                            description=f"Journal correction for {key}"))
     ext_seq += 1
-    ext_rows.append(ext_line(key, f"EX-{ext_seq:06d}", money(total),
-                             requires_manual=True))
+    ext_rows.append(ext_line(key, f"EX-{ext_seq:06d}", money(total)))
 
-# 9) Manual adjustments: posted on both systems with non-standard keys and
-#    equal amounts; flagged so only a human can match them in the app.
+# 9) Key-mismatched adjustment pairs: posted on both systems with equal
+#    amounts but DIFFERENT recon keys per side, so the match engine can never
+#    pair them — only a human can, in the app's two-table matcher.
 for j in range(PARAMS["n_manual_adjustments"]):
-    key = f"MANUAL-{j + 1:04d}"
+    gl_key = f"ADJ-GL-{j + 1:04d}"
+    ext_key = f"ADJ-EXT-{j + 1:04d}"
     cents = rng.randint(2000, 50000)
-    gl_rows.append(gl_line(key, money(cents), "4100-Services", requires_manual=True,
+    gl_rows.append(gl_line(gl_key, money(cents), "4100-Services",
                            description="Manual adjustment"))
     ext_seq += 1
-    ext_rows.append(ext_line(key, f"EX-{ext_seq:06d}", money(cents),
-                             requires_manual=True, description="Manual adjustment"))
+    ext_rows.append(ext_line(ext_key, f"EX-{ext_seq:06d}", money(cents),
+                             description="Manual adjustment"))
 
 print(f"GL lines: {len(gl_rows)} | External lines: {len(ext_rows)} | "
-      f"Recon groups: {key_seq + PARAMS['n_manual_adjustments']}")
+      f"Recon groups: {key_seq + 2 * PARAMS['n_manual_adjustments']}")
 
 # COMMAND ----------
 
 # DBTITLE 1,Write source tables to Unity Catalog
-gl_schema = "recon_key STRING, line_ref STRING, gl_account STRING, department STRING, description STRING, amount DOUBLE, entry_date DATE, requires_manual BOOLEAN"
-ext_schema = "recon_key STRING, line_ref STRING, processor STRING, description STRING, amount DOUBLE, settled_date DATE, requires_manual BOOLEAN"
+gl_schema = "recon_key STRING, line_ref STRING, gl_account STRING, department STRING, description STRING, amount DOUBLE, entry_date DATE"
+ext_schema = "recon_key STRING, line_ref STRING, processor STRING, description STRING, amount DOUBLE, settled_date DATE"
 
 gl_df = spark.createDataFrame(gl_rows, gl_schema)
 ext_df = spark.createDataFrame(ext_rows, ext_schema)
@@ -199,20 +199,19 @@ assert gl_written == len(gl_rows) and ext_written == len(ext_rows), "Row counts 
 # clean groups whose totals tie are auto-matched
 expected = {
     "auto_matched_groups": (PARAMS["n_base_one_to_one"] + PARAMS["n_installments"]
-                            + PARAMS["n_split_charges"]),
+                            + PARAMS["n_split_charges"]
+                            + PARAMS["n_corrected_groups"]),  # corrected groups tie out and auto-match
     "open_gl_lines": (
         PARAMS["n_amount_mismatch"]              # GL lines of mismatch groups
         + PARAMS["n_missing_in_external"]        # GL-only groups
         + PARAMS["n_duplicate_in_external"]      # one GL booking per duplicated settlement
-        + 2 * PARAMS["n_corrected_groups"]        # original + correction lines
-        + PARAMS["n_manual_adjustments"]          # adjustment GL lines
+        + PARAMS["n_manual_adjustments"]         # key-mismatched GL adjustment lines
     ),
     "open_external_lines": (
         PARAMS["n_amount_mismatch"]
         + PARAMS["n_missing_in_gl"]
         + 2 * PARAMS["n_duplicate_in_external"]  # both duplicate settlement lines
-        + PARAMS["n_corrected_groups"]
-        + PARAMS["n_manual_adjustments"]
+        + PARAMS["n_manual_adjustments"]         # key-mismatched external adjustment lines
     ),
 }
 display(expected)

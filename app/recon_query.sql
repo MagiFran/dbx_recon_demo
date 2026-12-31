@@ -5,9 +5,11 @@
 -- comments and string literals so consumers can split on them safely.
 -- Model: recon_matches links individual GL and external-system lines by their
 -- line_ref primary keys. Every logical match carries a match_id and a
--- match_type of automatic or manual. Amount enforcement: an automatic match
--- is only created when the two sides' totals are exactly equal, and the app
--- only lets a human create a manual match when the selected lines tie out.
+-- match_type of automatic or manual. The engine auto-matches only what it can
+-- prove: a recon_key group present on both sides with exactly equal totals.
+-- Everything else stays open for a human to match in the app, which enforces
+-- that the selected lines tie out to the cent. No flags are needed in the
+-- source tables — what cannot be proven automatically is simply left open.
 -- Manual matches are made in the app and are always preserved.
 
 -- 1) Ensure the match table exists
@@ -22,10 +24,9 @@ CREATE TABLE IF NOT EXISTS workspace.recon_demo.recon_matches (
   matched_at TIMESTAMP
 );
 
--- 2) Automatic matching: tie out every clean group, preserve manual matches.
---    A group is auto-matched when its GL and external totals are exactly equal,
---    no line on either side is flagged requires_manual, and the group does not
---    already carry a manual match.
+-- 2) Automatic matching: tie out every provable group, preserve manual matches.
+--    A group is auto-matched when it exists on both sides, its GL and external
+--    totals are exactly equal, and it does not already carry a manual match.
 CREATE OR REPLACE TABLE workspace.recon_demo.recon_matches AS
 WITH manual_rows AS (
   SELECT * FROM workspace.recon_demo.recon_matches WHERE match_type = 'manual'
@@ -35,15 +36,13 @@ manual_keys AS (
 ),
 gl_agg AS (
   SELECT recon_key,
-         ROUND(SUM(amount), 2) AS gl_total,
-         MAX(requires_manual) AS gl_manual
+         ROUND(SUM(amount), 2) AS gl_total
   FROM workspace.recon_demo.gl_ledger
   GROUP BY recon_key
 ),
 ext_agg AS (
   SELECT recon_key,
-         ROUND(SUM(amount), 2) AS ext_total,
-         MAX(requires_manual) AS ext_manual
+         ROUND(SUM(amount), 2) AS ext_total
   FROM workspace.recon_demo.external_system
   GROUP BY recon_key
 ),
@@ -52,8 +51,6 @@ candidates AS (
   FROM gl_agg
   JOIN ext_agg ON gl_agg.recon_key = ext_agg.recon_key
   WHERE gl_agg.gl_total = ext_agg.ext_total
-    AND gl_agg.gl_manual = false
-    AND ext_agg.ext_manual = false
     AND gl_agg.recon_key NOT IN (SELECT recon_key FROM manual_keys)
 ),
 gl_lines AS (
