@@ -1,6 +1,7 @@
+# The Databricks Apps runtime sets STREAMLIT_SERVER_PORT and
+# STREAMLIT_SERVER_ADDRESS automatically for Streamlit apps, so no
+# port needs to be configured here.
 command:
   - streamlit
   - run
   - app.py
-  - --server.port
-  - $PORT
