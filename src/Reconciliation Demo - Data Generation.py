@@ -6,12 +6,13 @@
 # MAGIC %md
 # MAGIC # Reconciliation Demo — Data Generation
 # MAGIC
-# MAGIC Seeded synthetic data for the GL vs external-system reconciliation demo. The data lifecycle is controlled **only from this notebook**:
+# MAGIC Seeded synthetic data for the GL vs external-system reconciliation demo. The object lifecycle AND data lifecycle are controlled **only from this notebook**:
 # MAGIC
-# MAGIC * **Reset** — drops ALL demo data (source tables, matches — manual matches included — the summary view and the batch control table) and rebuilds a fresh backlog with parameterized scenario counts, known by construction.
+# MAGIC * **Setup — Drop / Create** — the object lifecycle: **Drop** removes ALL demo objects (source tables, the match table — manual matches included — the summary view and the batch control table); **Create** rebuilds the EMPTY tables and the live summary view, and restores the app principal's object-level grants. Objects are created here only, never during data generation or reconciliation.
+# MAGIC * **Reset** — rebuilds a fresh backlog with parameterized scenario counts, known by construction — WITHOUT dropping or creating objects: source tables are overwritten, the match table is truncated (manual matches included), and batch numbering restarts at 0.
 # MAGIC * **Append** — adds a new numbered batch of transactions to both source tables, continuing line-ref and recon-key numbering so every batch uses fresh keys. Seed = SEED + batch number, so each batch's content is deterministic.
 # MAGIC
-# MAGIC Appended data stays unreconciled until the next reconciliation run, which matches only open lines; existing automatic and manual matches are retained until a Reset drops them. The Streamlit app can only run the automatic reconciliation and create manual matches — it never creates, drops, or regenerates data.
+# MAGIC Appended data stays unreconciled until the next reconciliation run, which matches only open lines; existing automatic and manual matches are retained until a Reset clears them. The Streamlit app can only run the automatic reconciliation and create manual matches — it never creates, drops, or regenerates data or objects.
 
 # COMMAND ----------
 
@@ -21,7 +22,7 @@ from datetime import date, timedelta
 
 SEED = 42  # backlog seed; each appended batch uses SEED + batch_no
 
-# Backlog scenarios — rebuilt only by the Reset cell (which drops ALL data,
+# Backlog scenarios — rebuilt only by the Reset cell (which clears ALL data,
 # manual matches included). Counts are known by construction.
 PARAMS = {
     "n_base_one_to_one": 4800,       # ordinary 1:1 groups (auto-matched)
@@ -70,6 +71,40 @@ EXT_SCHEMA_DDL = "recon_key STRING, line_ref STRING, processor STRING, descripti
 BATCH_EXP_DDL = ("batch_no INT, gl_lines INT, ext_lines INT, auto_groups INT, "
                  "open_gl INT, open_ext INT, m2o_gl_one INT, m2o_gl_many INT, "
                  "adj_pairs INT, created_at TIMESTAMP")
+MATCH_SCHEMA_DDL = ("match_id STRING, recon_key STRING, match_type STRING, side STRING, "
+                    "line_ref STRING, amount DOUBLE, matched_by STRING, matched_at TIMESTAMP")
+
+# Live summary view over the current data — KPIs are correct at all times,
+# including right after a manual match. run_ts is the live compute time.
+# Created only by the Setup (Create) cell in this notebook.
+SUMMARY_VIEW_DDL = f"""CREATE OR REPLACE VIEW {SCHEMA}.recon_summary AS
+WITH per_match AS (
+  SELECT match_id,
+         MAX(match_type) AS match_type,
+         MAX(recon_key) AS recon_key,
+         ROUND(SUM(CASE WHEN side = 'gl' THEN amount END), 2) AS gl_amount,
+         ROUND(SUM(CASE WHEN side = 'external' THEN amount END), 2) AS ext_amount
+  FROM {SCHEMA}.recon_matches
+  GROUP BY match_id
+)
+SELECT 'automatic_matches' AS bucket,
+       COUNT(*) AS item_count,
+       ROUND(SUM(gl_amount), 2) AS amount_total,
+       current_timestamp() AS run_ts
+FROM per_match WHERE match_type = 'automatic'
+UNION ALL
+SELECT 'manual_matches', COUNT(*), ROUND(SUM(gl_amount), 2), current_timestamp()
+FROM per_match WHERE match_type = 'manual'
+UNION ALL
+SELECT 'open_gl_lines', COUNT(*), ROUND(SUM(amount), 2), current_timestamp()
+FROM {SCHEMA}.gl_ledger
+WHERE NOT EXISTS (SELECT 1 FROM {SCHEMA}.recon_matches m
+                  WHERE m.side = 'gl' AND m.line_ref = gl_ledger.line_ref)
+UNION ALL
+SELECT 'open_external_lines', COUNT(*), ROUND(SUM(amount), 2), current_timestamp()
+FROM {SCHEMA}.external_system
+WHERE NOT EXISTS (SELECT 1 FROM {SCHEMA}.recon_matches m
+                  WHERE m.side = 'external' AND m.line_ref = external_system.line_ref)"""
 
 
 def batch_expectations(params, gl_rows, ext_rows):
@@ -223,10 +258,11 @@ def generate_batch(params, seed, counters):
 
 # COMMAND ----------
 
-# DBTITLE 1,Reset — rebuild the backlog
-# RESET — drop ALL demo data (source tables, automatic AND manual matches, the
-# summary view and the batch control table) and rebuild a fresh backlog.
-# The data lifecycle is controlled only from this notebook; the app only reconciles.
+# DBTITLE 1,Setup — drop all demo objects
+# SETUP (object lifecycle) — drop ALL demo objects: source tables, the match
+# table (automatic AND manual matches included), the summary view, and the
+# batch control table. Run this only to tear the environment down; the Create
+# cell below rebuilds the empty objects. Data generation never drops objects.
 def _drop(name):
     for ddl in (f"DROP TABLE IF EXISTS {SCHEMA}.{name}", f"DROP VIEW IF EXISTS {SCHEMA}.{name}"):
         try:
@@ -236,9 +272,56 @@ def _drop(name):
 
 for obj in ("gl_ledger", "external_system", "recon_matches", "recon_summary", "batch_expectations"):
     _drop(obj)
-print("Dropped all recon_demo data (manual matches included)")
+print("Dropped all recon_demo objects — run the Create cell to rebuild them empty")
 
+# COMMAND ----------
+
+# DBTITLE 1,Setup — create empty tables and views
+# SETUP (object lifecycle) — create the EMPTY demo objects. Tables and views
+# are created here only: the Reset and Append cells just write data, and the
+# reconciliation notebook and app only add match rows. Also restores the app
+# principal's object-level grants (dropped along with the objects above) —
+# scoped to existing objects, never CREATE privileges.
 spark.sql(f"CREATE SCHEMA IF NOT EXISTS {SCHEMA}")
+
+for table, ddl in (
+    ("gl_ledger", GL_SCHEMA_DDL),
+    ("external_system", EXT_SCHEMA_DDL),
+    ("recon_matches", MATCH_SCHEMA_DDL),
+    ("batch_expectations", BATCH_EXP_DDL),
+):
+    spark.sql(f"CREATE TABLE IF NOT EXISTS {SCHEMA}.{table} ({ddl})")
+    print(f"Empty table {table} present (created if absent)")
+
+spark.sql(SUMMARY_VIEW_DDL)
+print("Live summary view recon_summary present")
+
+APP_PRINCIPAL = "5710d58a-0b43-4aae-ae8c-0687024b702b"  # app-149ycb recon-demo-app
+for grant_sql in (
+    f"GRANT SELECT ON TABLE {SCHEMA}.gl_ledger TO `{APP_PRINCIPAL}`",
+    f"GRANT SELECT ON TABLE {SCHEMA}.external_system TO `{APP_PRINCIPAL}`",
+    f"GRANT SELECT, MODIFY ON TABLE {SCHEMA}.recon_matches TO `{APP_PRINCIPAL}`",
+    f"GRANT SELECT ON VIEW {SCHEMA}.recon_summary TO `{APP_PRINCIPAL}`",
+):
+    try:
+        spark.sql(grant_sql)
+        print(f"Restored app grant: {grant_sql.split(' ON ')[1].split(' TO ')[0]}")
+    except Exception as exc:  # noqa: BLE001 - non-owners can still generate data
+        print(f"WARNING: could not restore a grant ({exc}). The app may fail until "
+              f"an owner re-grants its object-level privileges.")
+
+# COMMAND ----------
+
+# DBTITLE 1,Reset — rebuild the backlog
+# RESET — rebuild the backlog WITHOUT dropping or creating objects (the Setup
+# cells above own the object lifecycle): source tables are overwritten with a
+# fresh backlog, the match table is truncated (automatic AND manual matches
+# cleared), and batch numbering restarts at 0.
+assert spark.catalog.tableExists(f"{SCHEMA}.gl_ledger"), "Objects missing — run the Setup (Create) cell first"
+assert spark.catalog.tableExists(f"{SCHEMA}.recon_matches"), "Objects missing — run the Setup (Create) cell first"
+
+spark.sql(f"TRUNCATE TABLE {SCHEMA}.recon_matches")
+print("Match table truncated (manual matches included)")
 
 gl_rows, ext_rows, counters, exp = generate_batch(PARAMS, SEED, (0, 0, 0, 0))
 
