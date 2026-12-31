@@ -19,7 +19,9 @@ from databricks.sdk import WorkspaceClient
 SCHEMA = "workspace.recon_demo"
 WAREHOUSE_ID = "04f0c8748565a668"  # Serverless Starter Warehouse (Pro SQL)
 RECON_SQL_PATH = Path(__file__).parent / "recon_query.sql"
-NUMERIC_TYPES = {"DOUBLE", "FLOAT", "LONG", "INT", "SHORT", "DECIMAL"}
+NUMERIC_TYPES = {
+    "DOUBLE", "FLOAT", "LONG", "INT", "SHORT", "BIGINT", "SMALLINT", "TINYINT", "DECIMAL", "NUMERIC",
+}
 
 st.set_page_config(page_title="GL vs External System Reconciliation", page_icon="🧾", layout="wide")
 
@@ -34,6 +36,13 @@ def _state_of(resp) -> str:
     """The SDK returns an enum for status.state; normalize it to a plain string."""
     state = resp.status.state
     return state.value if hasattr(state, "value") else str(state)
+
+
+def _base_type(t) -> str:
+    """The SDK also returns an enum for column type_name; normalize it to an
+    upper-case base type (e.g. DECIMAL(20,2) -> DECIMAL)."""
+    s = t.value if hasattr(t, "value") else str(t)
+    return s.split("(")[0].strip().upper()
 
 
 def execute(sql: str, row_limit: int | None = None) -> pd.DataFrame:
@@ -59,7 +68,7 @@ def execute(sql: str, row_limit: int | None = None) -> pd.DataFrame:
     types = {c.name: c.type_name for c in resp.manifest.schema.columns}
     df = pd.DataFrame([tuple(row) for row in resp.result.data_array], columns=columns)
     for name, col_type in types.items():
-        if col_type in NUMERIC_TYPES:
+        if _base_type(col_type) in NUMERIC_TYPES:
             df[name] = pd.to_numeric(df[name])
     return df
 
