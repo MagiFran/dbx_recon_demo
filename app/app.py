@@ -17,6 +17,7 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 from databricks.sdk import WorkspaceClient
+from databricks.sdk.service.sql import StatementParameterListItem
 
 SCHEMA = "workspace.recon_demo"
 WAREHOUSE_ID = "04f0c8748565a668"  # Serverless Starter Warehouse (Pro SQL)
@@ -47,12 +48,21 @@ def _base_type(t) -> str:
     return s.split("(")[0].strip().upper()
 
 
-def execute(sql: str, row_limit: int | None = None) -> pd.DataFrame:
-    """Run one SQL statement on the warehouse and return its result as a DataFrame."""
+def execute(sql: str, row_limit: int | None = None, parameters: list | None = None) -> pd.DataFrame:
+    """Run one SQL statement on the warehouse and return its result as a DataFrame.
+
+    Dynamic values must be passed via `parameters` (named, typed) so they are
+    never interpolated into the SQL text itself.
+    """
     kwargs = {"statement": sql, "warehouse_id": WAREHOUSE_ID, "wait_timeout": "50s"}
     if row_limit is not None:
         kwargs["row_limit"] = row_limit
         kwargs["byte_limit"] = 25 * 1024 * 1024  # API maximum is 26,214,400 bytes
+    if parameters:
+        kwargs["parameters"] = [
+            p if isinstance(p, StatementParameterListItem) else StatementParameterListItem(**p)
+            for p in parameters
+        ]
     resp = get_client().statement_execution.execute_statement(**kwargs)
     # The API waits at most 50s; if the warehouse is still starting or the
     # query runs longer, poll until it finishes (bounded at 5 minutes).
@@ -84,29 +94,29 @@ def load_recon_statements() -> list[str]:
 
 @st.cache_data(ttl=60)
 def get_summary() -> pd.DataFrame:
-    return execute(
-        f"SELECT bucket, item_count, amount_total, run_ts "
-        f"FROM {SCHEMA}.recon_summary",
-        row_limit=1000,
+    sql = (
+        "SELECT bucket, item_count, amount_total, run_ts "
+        "FROM " + SCHEMA + ".recon_summary"
     )
+    return execute(sql, row_limit=1000)
 
 
 @st.cache_data(ttl=60)
 def get_open_items() -> pd.DataFrame:
-    df = execute(
-        f"SELECT side, line_ref, recon_key, amount, description, requires_manual FROM ("
-        f"  SELECT 'gl' AS side, line_ref, recon_key, amount, description, requires_manual"
-        f"  FROM {SCHEMA}.gl_ledger"
-        f"  WHERE NOT EXISTS (SELECT 1 FROM {SCHEMA}.recon_matches m"
-        f"                    WHERE m.side = 'gl' AND m.line_ref = gl_ledger.line_ref)"
-        f"  UNION ALL"
-        f"  SELECT 'external', line_ref, recon_key, amount, description, requires_manual"
-        f"  FROM {SCHEMA}.external_system"
-        f"  WHERE NOT EXISTS (SELECT 1 FROM {SCHEMA}.recon_matches m"
-        f"                    WHERE m.side = 'external' AND m.line_ref = external_system.line_ref)"
-        f") ORDER BY recon_key, side, line_ref",
-        row_limit=100000,
+    sql = (
+        "SELECT side, line_ref, recon_key, amount, description, requires_manual FROM ("
+        "  SELECT 'gl' AS side, line_ref, recon_key, amount, description, requires_manual"
+        "  FROM " + SCHEMA + ".gl_ledger"
+        "  WHERE NOT EXISTS (SELECT 1 FROM " + SCHEMA + ".recon_matches m"
+        "                    WHERE m.side = 'gl' AND m.line_ref = gl_ledger.line_ref)"
+        "  UNION ALL"
+        "  SELECT 'external', line_ref, recon_key, amount, description, requires_manual"
+        "  FROM " + SCHEMA + ".external_system"
+        "  WHERE NOT EXISTS (SELECT 1 FROM " + SCHEMA + ".recon_matches m"
+        "                    WHERE m.side = 'external' AND m.line_ref = external_system.line_ref)"
+        ") ORDER BY recon_key, side, line_ref"
     )
+    df = execute(sql, row_limit=100000)
     # The statement API returns booleans as strings; normalize for filtering
     if not df.empty:
         df["requires_manual"] = (
@@ -117,16 +127,16 @@ def get_open_items() -> pd.DataFrame:
 
 @st.cache_data(ttl=60)
 def get_matches() -> pd.DataFrame:
-    return execute(
-        f"SELECT match_id, MAX(match_type) AS match_type, MAX(recon_key) AS recon_key, "
-        f"       COUNT(CASE WHEN side = 'gl' THEN 1 END) AS gl_lines, "
-        f"       COUNT(CASE WHEN side = 'external' THEN 1 END) AS external_lines, "
-        f"       ROUND(SUM(CASE WHEN side = 'gl' THEN amount END), 2) AS gl_amount, "
-        f"       ROUND(SUM(CASE WHEN side = 'external' THEN amount END), 2) AS ext_amount, "
-        f"       MAX(matched_by) AS matched_by "
-        f"FROM {SCHEMA}.recon_matches GROUP BY match_id ORDER BY match_id",
-        row_limit=100000,
+    sql = (
+        "SELECT match_id, MAX(match_type) AS match_type, MAX(recon_key) AS recon_key, "
+        "       COUNT(CASE WHEN side = 'gl' THEN 1 END) AS gl_lines, "
+        "       COUNT(CASE WHEN side = 'external' THEN 1 END) AS external_lines, "
+        "       ROUND(SUM(CASE WHEN side = 'gl' THEN amount END), 2) AS gl_amount, "
+        "       ROUND(SUM(CASE WHEN side = 'external' THEN amount END), 2) AS ext_amount, "
+        "       MAX(matched_by) AS matched_by "
+        "FROM " + SCHEMA + ".recon_matches GROUP BY match_id ORDER BY match_id"
     )
+    return execute(sql, row_limit=100000)
 
 
 @st.cache_resource
@@ -291,23 +301,26 @@ with tab_manual:
             match_id = f"M-{time.strftime('%Y%m%d%H%M%S')}"
             recon_key = gl_options[gl_sel[0]][1]
             matched_by = get_current_user()
-            values = []
-            for label in gl_sel:
-                line_ref, _key, amount = gl_options[label]
-                values.append(
-                    f"('{match_id}', '{recon_key}', 'manual', 'gl', '{line_ref}', {amount}, "
-                    f"'{matched_by}', current_timestamp())"
+            selected = [("gl", gl_options[label]) for label in gl_sel]
+            selected += [("external", ext_options[label]) for label in ext_sel]
+            # Typed, named parameters — runtime values are never interpolated into SQL
+            parameters = [
+                {"name": "match_id", "value": match_id, "type": "STRING"},
+                {"name": "recon_key", "value": recon_key, "type": "STRING"},
+                {"name": "matched_by", "value": matched_by, "type": "STRING"},
+            ]
+            rows_sql = []
+            for i, (side, (line_ref, _key, amount)) in enumerate(selected):
+                parameters.append({"name": f"line_ref_{i}", "value": line_ref, "type": "STRING"})
+                parameters.append({"name": f"amount_{i}", "value": str(amount), "type": "DOUBLE"})
+                rows_sql.append(
+                    f"(:match_id, :recon_key, 'manual', '{side}', :line_ref_{i}, :amount_{i}, "
+                    ":matched_by, current_timestamp())"
                 )
-            for label in ext_sel:
-                line_ref, _key, amount = ext_options[label]
-                values.append(
-                    f"('{match_id}', '{recon_key}', 'manual', 'external', '{line_ref}', {amount}, "
-                    f"'{matched_by}', current_timestamp())"
-                )
-            insert = f"INSERT INTO {SCHEMA}.recon_matches VALUES {', '.join(values)}"
+            insert = "INSERT INTO " + SCHEMA + ".recon_matches VALUES " + ", ".join(rows_sql)
             try:
                 with st.spinner("Creating manual match..."):
-                    execute(insert)
+                    execute(insert, parameters=parameters)
                 st.cache_data.clear()
                 st.success(f"Created manual match {match_id}")
                 st.rerun()
