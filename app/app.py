@@ -80,7 +80,14 @@ def execute(sql: str, row_limit: int | None = None, parameters: list | None = No
         detail = error.message if error else "unknown error"
         raise RuntimeError(f"Statement failed ({_state_of(resp)}): {detail}")
     if resp.result is None or not resp.result.data_array:
-        return pd.DataFrame()
+        # Zero rows: keep the column schema so empty DataFrames still carry
+        # their columns. A bare pd.DataFrame() has none, which crashes any
+        # later matches["match_type"]-style access with a confusing KeyError
+        # (e.g. right after a rebuild, before the first reconciliation run).
+        columns = []
+        if resp.manifest is not None and resp.manifest.schema is not None:
+            columns = [c.name for c in resp.manifest.schema.columns]
+        return pd.DataFrame(columns=columns)
     columns = [c.name for c in resp.manifest.schema.columns]
     types = {c.name: c.type_name for c in resp.manifest.schema.columns}
     df = pd.DataFrame([tuple(row) for row in resp.result.data_array], columns=columns)
@@ -341,6 +348,11 @@ with tab_manual:
                 st.error(f"Creating the match failed: {exc}")
 
 with tab_matches:
+    if matches.empty:
+        st.info(
+            "No matches yet — run the reconciliation first (sidebar ▶ Run "
+            "reconciliation, or the Reconciliation notebook in src/)."
+        )
     type_options = sorted(matches["match_type"].unique().tolist())
     selected_types = st.multiselect("Match type", type_options, default=type_options, key="mt_type")
     filtered_matches = matches[matches["match_type"].isin(selected_types)]
@@ -360,6 +372,15 @@ with tab_m2o:
         "by several external installments, or one external charge split across several GL "
         "accounts. Match totals are compared, so these tie out exactly."
     )
+    if m2o.empty:
+        if matches.empty:
+            st.info(
+                "No many-to-one matches yet — no matches exist at all. Run the "
+                "reconciliation first (sidebar ▶ Run reconciliation, or the "
+                "Reconciliation notebook in src/)."
+            )
+        else:
+            st.info("No many-to-one matches among the current matches.")
     st.markdown(f"**{len(m2o):,} many-to-one matches**")
     st.dataframe(
         m2o,
