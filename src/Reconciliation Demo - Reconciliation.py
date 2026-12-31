@@ -37,12 +37,17 @@ print("Reconciliation tables refreshed")
 # DBTITLE 1,Verify against expected classification
 import pyspark.sql.functions as F
 
-# Expected state mirrors PARAMS in 'Reconciliation Demo - Data Generation'
+matches = spark.table("workspace.recon_demo.recon_matches")
+
+# Manual matches grow as humans pair open lines in the app, so the expected
+# manual/open counts are derived from the matches table against the
+# known-by-construction baselines (which assume zero manual matches)
+manual_rows = matches.where("match_type = 'manual'")
 expected = {
     "automatic_matches": 4830,           # 4800 base + 15 installment + 10 split-charge + 5 journal-corrected groups
-    "manual_matches": 0,                 # none until a human matches in the app
-    "open_gl_lines": 63,                 # 20 mismatch + 30 GL-only + 10 duplicate + 3 key-mismatched adjustment
-    "open_external_lines": 58,           # 20 mismatch + 15 external-only + 20 duplicate + 3 key-mismatched adjustment
+    "manual_matches": manual_rows.select("match_id").distinct().count(),
+    "open_gl_lines": 63 - manual_rows.where("side = 'gl'").count(),           # 20 mismatch + 30 GL-only + 10 duplicate + 3 key-mismatched, minus manually matched
+    "open_external_lines": 58 - manual_rows.where("side = 'external'").count(),  # 20 mismatch + 15 external-only + 20 duplicate + 3 key-mismatched, minus manually matched
 }
 
 summary = spark.table("workspace.recon_demo.recon_summary")
@@ -52,8 +57,6 @@ for bucket, exp in expected.items():
     assert act == exp, f"{bucket}: expected {exp}, got {act}"
 print("Match counts and open items match the injected discrepancies")
 display(summary.orderBy("bucket"))
-
-matches = spark.table("workspace.recon_demo.recon_matches")
 
 # Amount enforcement: every match must tie out exactly between the two sides
 per_match = matches.groupBy("match_id", "match_type").agg(
@@ -89,10 +92,16 @@ adj_open = spark.sql("""
       AND NOT EXISTS (SELECT 1 FROM workspace.recon_demo.recon_matches m
                       WHERE m.side = 'external' AND m.line_ref = external_system.line_ref)
 """)
-print(f"Key-mismatched adjustment lines left open for the app: {adj_open.count()} (expect 6: 3 pairs x 2)")
-assert adj_open.count() == 6, "All key-mismatched adjustment lines must remain open"
+matched_adj = spark.sql("""
+    SELECT count(*) AS n FROM workspace.recon_demo.recon_matches m
+    WHERE (m.side = 'gl' AND m.line_ref IN (SELECT line_ref FROM workspace.recon_demo.gl_ledger WHERE recon_key LIKE 'ADJ-GL-%'))
+       OR (m.side = 'external' AND m.line_ref IN (SELECT line_ref FROM workspace.recon_demo.external_system WHERE recon_key LIKE 'ADJ-EXT-%'))
+""").collect()[0]["n"]
+expected_adj = 6 - matched_adj
+print(f"Key-mismatched adjustment lines left open for the app: {adj_open.count()} (expect {expected_adj}: 3 pairs x 2 minus {matched_adj} manually matched)")
+assert adj_open.count() == expected_adj, "Unmatched key-mismatched adjustment lines must remain open"
 gl_adj = {r["amount"] for r in adj_open.where("side = 'gl'").collect()}
 ext_adj = {r["amount"] for r in adj_open.where("side = 'external'").collect()}
-assert gl_adj == ext_adj and len(gl_adj) == 3, "Adjustment amounts must pair up across sides"
-print(f"Adjustment pairs manually matchable: {sorted(gl_adj)}")
+assert gl_adj == ext_adj, "Remaining adjustment amounts must pair up across sides"
+print(f"Adjustment pairs still manually matchable: {sorted(gl_adj)}")
 display(adj_open.orderBy("amount", "side"))

@@ -71,8 +71,8 @@ SELECT CONCAT('A-', regexp_replace(recon_key, '^RK-', '')) AS match_id,
        'gl' AS side,
        line_ref,
        amount,
-       NULL AS matched_by,
-       NULL AS matched_at
+       'system' AS matched_by,
+       current_timestamp() AS matched_at
 FROM gl_lines
 UNION ALL
 SELECT CONCAT('A-', regexp_replace(recon_key, '^RK-', '')) AS match_id,
@@ -81,8 +81,8 @@ SELECT CONCAT('A-', regexp_replace(recon_key, '^RK-', '')) AS match_id,
        'external' AS side,
        line_ref,
        amount,
-       NULL AS matched_by,
-       NULL AS matched_at
+       'system' AS matched_by,
+       current_timestamp() AS matched_at
 FROM ext_lines;
 
 -- 3) Summarize matches and open items
