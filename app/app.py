@@ -10,8 +10,10 @@ Match-based reconciliation over workspace.recon_demo:
   - Run-reconciliation button that re-executes app/recon_query.sql verbatim
     (the same SQL the reconciliation notebook runs) via the Databricks SDK.
     Incremental: matches only unreconciled (open) lines; existing automatic
-    and manual matches are retained. recon_summary is a live view, so the
-    KPIs are correct at all times.
+    and manual matches are retained. The file holds the INSERT only — no DDL,
+    so the app never creates or replaces tables or views and needs no schema
+    CREATE privileges. recon_summary is a live view, so the KPIs are correct
+    at all times.
 """
 
 import time

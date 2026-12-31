@@ -2,7 +2,7 @@
 # MAGIC %md
 # MAGIC # Reconciliation Demo — Reconciliation
 # MAGIC
-# MAGIC Runs the shared match-engine SQL (`app/recon_query.sql`) **incrementally**: every `recon_key` group whose still-open lines are present on both sides with exactly equal totals is matched automatically — one `recon_matches` row per line, linked by `line_ref` primary keys, all lines of a match sharing a `match_id`. Existing automatic and manual matches are retained untouched, so reruns only match newly appended data and are naturally idempotent. `recon_summary` is a **live view**, so KPIs are correct at all times, including right after a manual match. Everything the engine cannot prove (mismatched amounts, one-sided entries, duplicated settlements, key-mismatched adjustment pairs) stays open for a human to match in the app. The result is verified against the accumulated batch expectations recorded by the data-generation notebook (Reset/Append). The Streamlit app re-runs the exact same SQL file on demand.
+# MAGIC Runs the shared match-engine SQL (`app/recon_query.sql`) **incrementally**: every `recon_key` group whose still-open lines are present on both sides with exactly equal totals is matched automatically — one `recon_matches` row per line, linked by `line_ref` primary keys, all lines of a match sharing a `match_id`. Existing automatic and manual matches are retained untouched, so reruns only match newly appended data and are naturally idempotent. `recon_summary` is a **live view**, so KPIs are correct at all times, including right after a manual match. Everything the engine cannot prove (mismatched amounts, one-sided entries, duplicated settlements, key-mismatched adjustment pairs) stays open for a human to match in the app. The result is verified against the accumulated batch expectations recorded by the data-generation notebook (Reset/Append). DDL lives here only: this notebook creates `recon_matches` and the live view and restores the app principal's object-level grants (a Reset drops both objects and their grants). The shared SQL file — and the Streamlit app's Run button — contain the incremental INSERT only, so the app never needs schema CREATE privileges.
 
 # COMMAND ----------
 
@@ -12,11 +12,13 @@ from pathlib import Path
 # Single source of truth: the Streamlit app's Run-reconciliation button executes this same file.
 RECON_SQL_PATH = Path("/Workspace/Users/margaret.francisco@gmail.com/dbx_recon_demo/app/recon_query.sql")
 
-# Drop comment lines, then split on the statement-terminating semicolons
+# Drop comment lines, then split on the statement-terminating semicolons.
+# The shared file holds the incremental INSERT only — its DDL lives in the
+# execute cell below (notebook-only, so the app needs no CREATE privileges).
 text = RECON_SQL_PATH.read_text()
 lines = [ln for ln in text.splitlines() if not ln.strip().startswith("--")]
 statements = [s.strip() for s in "\n".join(lines).split(";") if s.strip()]
-assert len(statements) == 3, f"Expected 3 statements, found {len(statements)}"
+assert len(statements) == 1, f"Expected 1 statement (the INSERT), found {len(statements)}"
 print(f"{RECON_SQL_PATH.name}: {len(statements)} statements")
 for i, s in enumerate(statements, 1):
     print(f"  {i}. {s.splitlines()[0]}")
@@ -24,12 +26,74 @@ for i, s in enumerate(statements, 1):
 # COMMAND ----------
 
 # DBTITLE 1,Execute reconciliation
-# Incremental: statement 1 creates recon_matches if absent, statement 2 INSERTs
-# matches for open lines only (existing matches retained), statement 3
-# (re)creates the live summary view.
+# DDL lives here, notebook-only: the shared recon_query.sql (and the app's Run
+# button) contain the incremental INSERT only. A data-generation Reset drops
+# recon_matches and recon_summary — and their grants — so recreate both here.
+spark.sql("""
+CREATE TABLE IF NOT EXISTS workspace.recon_demo.recon_matches (
+  match_id STRING,
+  recon_key STRING,
+  match_type STRING,
+  side STRING,
+  line_ref STRING,
+  amount DOUBLE,
+  matched_by STRING,
+  matched_at TIMESTAMP
+)
+""")
+print("recon_matches present (created if absent)")
+
+spark.sql("""
+CREATE OR REPLACE VIEW workspace.recon_demo.recon_summary AS
+WITH per_match AS (
+  SELECT match_id,
+         MAX(match_type) AS match_type,
+         MAX(recon_key) AS recon_key,
+         ROUND(SUM(CASE WHEN side = 'gl' THEN amount END), 2) AS gl_amount,
+         ROUND(SUM(CASE WHEN side = 'external' THEN amount END), 2) AS ext_amount
+  FROM workspace.recon_demo.recon_matches
+  GROUP BY match_id
+)
+SELECT 'automatic_matches' AS bucket,
+       COUNT(*) AS item_count,
+       ROUND(SUM(gl_amount), 2) AS amount_total,
+       current_timestamp() AS run_ts
+FROM per_match WHERE match_type = 'automatic'
+UNION ALL
+SELECT 'manual_matches', COUNT(*), ROUND(SUM(gl_amount), 2), current_timestamp()
+FROM per_match WHERE match_type = 'manual'
+UNION ALL
+SELECT 'open_gl_lines', COUNT(*), ROUND(SUM(amount), 2), current_timestamp()
+FROM workspace.recon_demo.gl_ledger
+WHERE NOT EXISTS (SELECT 1 FROM workspace.recon_demo.recon_matches m
+                  WHERE m.side = 'gl' AND m.line_ref = gl_ledger.line_ref)
+UNION ALL
+SELECT 'open_external_lines', COUNT(*), ROUND(SUM(amount), 2), current_timestamp()
+FROM workspace.recon_demo.external_system
+WHERE NOT EXISTS (SELECT 1 FROM workspace.recon_demo.recon_matches m
+                  WHERE m.side = 'external' AND m.line_ref = external_system.line_ref)
+""")
+print("Live summary view recon_summary present")
+
+# The shared incremental INSERT — the exact statement the app's Run button runs
 for stmt in statements:
     spark.sql(stmt)
     print(f"Executed: {stmt.splitlines()[0]}")
+
+# Restore the app principal's object-level grants (dropped along with the
+# objects by a Reset). Scoped to existing objects only: the app can read the
+# sources and the view and read/append recon_matches — no CREATE privileges.
+APP_PRINCIPAL = "5710d58a-0b43-4aae-ae8c-0687024b702b"  # app-149ycb recon-demo-app
+for grant_sql in (
+    f"GRANT SELECT, MODIFY ON TABLE workspace.recon_demo.recon_matches TO `{APP_PRINCIPAL}`",
+    f"GRANT SELECT ON VIEW workspace.recon_demo.recon_summary TO `{APP_PRINCIPAL}`",
+):
+    try:
+        spark.sql(grant_sql)
+        print(f"Restored app grant: {grant_sql.split(' ON ')[1].split(' TO ')[0]}")
+    except Exception as exc:  # noqa: BLE001 - non-owners can still reconcile
+        print(f"WARNING: could not restore a grant ({exc}). The app may fail until "
+              f"an owner re-grants SELECT/MODIFY to the app principal.")
 print("Incremental reconciliation done: new automatic matches inserted, existing matches retained")
 
 # COMMAND ----------

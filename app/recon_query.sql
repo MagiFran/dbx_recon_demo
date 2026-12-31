@@ -3,6 +3,12 @@
 -- Streamlit app's Run-reconciliation button (Databricks SDK statement execution).
 -- Each statement is terminated by a single semicolon. Keep semicolons out of
 -- comments and string literals so consumers can split on them safely.
+-- This file holds the incremental automatic-match INSERT only — NO DDL. The
+-- match table (recon_matches) and the live summary view (recon_summary) are
+-- created by the reconciliation notebook, which also restores the app
+-- principal's object-level grants after a data-generation Reset drops them.
+-- The app principal therefore needs only SELECT/MODIFY on existing objects,
+-- never CREATE privileges on the schema.
 -- Model: recon_matches links individual GL and external-system lines by their
 -- line_ref primary keys. Every logical match carries a match_id and a
 -- match_type of automatic or manual. The engine auto-matches only what it can
@@ -15,19 +21,7 @@
 -- manual alike — are retained untouched until the notebook's Reset drops all
 -- data, so reruns are naturally idempotent.
 
--- 1) Ensure the match table exists
-CREATE TABLE IF NOT EXISTS workspace.recon_demo.recon_matches (
-  match_id STRING,
-  recon_key STRING,
-  match_type STRING,
-  side STRING,
-  line_ref STRING,
-  amount DOUBLE,
-  matched_by STRING,
-  matched_at TIMESTAMP
-);
-
--- 2) Incremental automatic matching: INSERT matches for open lines only.
+-- Incremental automatic matching: INSERT matches for open lines only.
 --    A group is auto-matched when its still-open GL and external lines are
 --    present on both sides, their rounded totals are exactly equal, and the
 --    recon_key does not already appear in recon_matches (automatic or manual).
@@ -97,35 +91,3 @@ SELECT CONCAT('A-', regexp_replace(recon_key, '^RK-', '')) AS match_id,
        'system' AS matched_by,
        current_timestamp() AS matched_at
 FROM ext_lines;
-
--- 3) Live summary: a view over the current data, so the KPIs are correct at
---    all times — including right after a manual match, before the next run.
---    run_ts is the live compute time (each query evaluates current_timestamp()).
-CREATE OR REPLACE VIEW workspace.recon_demo.recon_summary AS
-WITH per_match AS (
-  SELECT match_id,
-         MAX(match_type) AS match_type,
-         MAX(recon_key) AS recon_key,
-         ROUND(SUM(CASE WHEN side = 'gl' THEN amount END), 2) AS gl_amount,
-         ROUND(SUM(CASE WHEN side = 'external' THEN amount END), 2) AS ext_amount
-  FROM workspace.recon_demo.recon_matches
-  GROUP BY match_id
-)
-SELECT 'automatic_matches' AS bucket,
-       COUNT(*) AS item_count,
-       ROUND(SUM(gl_amount), 2) AS amount_total,
-       current_timestamp() AS run_ts
-FROM per_match WHERE match_type = 'automatic'
-UNION ALL
-SELECT 'manual_matches', COUNT(*), ROUND(SUM(gl_amount), 2), current_timestamp()
-FROM per_match WHERE match_type = 'manual'
-UNION ALL
-SELECT 'open_gl_lines', COUNT(*), ROUND(SUM(amount), 2), current_timestamp()
-FROM workspace.recon_demo.gl_ledger
-WHERE NOT EXISTS (SELECT 1 FROM workspace.recon_demo.recon_matches m
-                  WHERE m.side = 'gl' AND m.line_ref = gl_ledger.line_ref)
-UNION ALL
-SELECT 'open_external_lines', COUNT(*), ROUND(SUM(amount), 2), current_timestamp()
-FROM workspace.recon_demo.external_system
-WHERE NOT EXISTS (SELECT 1 FROM workspace.recon_demo.recon_matches m
-                  WHERE m.side = 'external' AND m.line_ref = external_system.line_ref);
