@@ -38,6 +38,7 @@ expected = {
     "missing_in_external": 30,
     "missing_in_gl": 15,
     "duplicate_in_external": 10,
+    "manual_review": 8,                  # 5 journal corrections + 3 manual adjustments (non-standard keys)
 }
 
 summary = spark.table("workspace.recon_demo.recon_summary")
@@ -47,6 +48,11 @@ for cls, exp in expected.items():
     assert act == exp, f"{cls}: expected {exp} groups, got {act}"
 print("All class counts match the injected discrepancies")
 display(summary.orderBy("recon_class"))
+
+# Manual-review groups must be exactly the non-standard recon keys
+manual = spark.table("workspace.recon_demo.recon_exceptions").where("recon_class = 'manual_review'")
+assert manual.where("recon_key RLIKE '^RK-[0-9]{6}$'").count() == 0, "manual_review must only contain non-standard keys"
+display(manual.orderBy("recon_key"))
 
 # Many-to-one groups (both directions) must classify as matched with differing line counts
 m2o = spark.table("workspace.recon_demo.recon_exceptions").where(

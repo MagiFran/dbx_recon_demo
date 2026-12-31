@@ -1,4 +1,8 @@
 # Databricks notebook source
+# /// script
+# [tool.databricks.environment]
+# environment_version = "6"
+# ///
 # MAGIC %md
 # MAGIC # Reconciliation Demo — Data Generation
 # MAGIC
@@ -22,6 +26,7 @@ PARAMS = {
     "n_duplicate_in_external": 10,   # external side repeats a line_ref (true duplicate)
     "n_installments": 15,            # 1 GL line settled by 2-4 external lines
     "n_split_charges": 10,           # 2-3 GL lines (split across accounts) settle 1 external line
+    "n_manual_review": 8,            # non-standard recon keys (journal corrections, manual adjustments)
 }
 print(PARAMS)
 
@@ -136,7 +141,38 @@ for _ in range(PARAMS["n_split_charges"]):
     ext_seq += 1
     ext_rows.append(ext_line(key, f"EX-{ext_seq:06d}", money(cents)))
 
-print(f"GL lines: {len(gl_rows)} | External lines: {len(ext_rows)} | Recon groups: {key_seq}")
+# 8) Manual-review groups: recon keys that do not follow the standard pattern
+#    (journal corrections, manual adjustments) cannot be auto-matched. The
+#    reconciliation flags them for a human to reconcile.
+#    a) Journal corrections: a GL line "<orig_key>-CORR" that clears the amount
+#       of an existing (otherwise matched) base group.
+#    b) Manual adjustments posted with free-form MANUAL-xxxx keys.
+n_corrections = 5
+for i in rng.sample(range(PARAMS["n_base_one_to_one"]), n_corrections):
+    orig_key, _ref, account, _dept, _desc, amount, _entry = gl_rows[i]
+    gl_seq += 1
+    gl_rows.append((
+        f"{orig_key}-CORR",
+        f"GL-{gl_seq:06d}",
+        account,
+        "Finance",
+        f"Journal correction clearing {orig_key}",
+        -amount,
+        date.today() - timedelta(days=rng.randint(0, 30)),
+    ))
+for j in range(PARAMS["n_manual_review"] - n_corrections):
+    gl_seq += 1
+    gl_rows.append((
+        f"MANUAL-{j + 1:04d}",
+        f"GL-{gl_seq:06d}",
+        "4100-Services",
+        "Finance",
+        "Manual adjustment pending reconciliation",
+        money(rng.choice([-1, 1]) * rng.randint(2000, 50000)),
+        date.today() - timedelta(days=rng.randint(0, 30)),
+    ))
+
+print(f"GL lines: {len(gl_rows)} | External lines: {len(ext_rows)} | Recon groups: {key_seq + PARAMS['n_manual_review']}")
 
 # COMMAND ----------
 
@@ -168,7 +204,8 @@ expected = {
     "missing_in_external": PARAMS["n_missing_in_external"],
     "missing_in_gl": PARAMS["n_missing_in_gl"],
     "duplicate_in_external": PARAMS["n_duplicate_in_external"],
+    "manual_review": PARAMS["n_manual_review"],
 }
-assert sum(expected.values()) == key_seq, "Expected class counts must cover every group"
+assert sum(expected.values()) == key_seq + PARAMS["n_manual_review"], "Expected class counts must cover every group"
 display(expected)
 display(spark.table("workspace.recon_demo.gl_ledger").limit(5))

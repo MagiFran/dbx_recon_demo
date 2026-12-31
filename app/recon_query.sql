@@ -3,6 +3,9 @@
 -- Streamlit app's Run-reconciliation button (Databricks SDK statement execution).
 -- Each statement is terminated by a single semicolon. Keep semicolons out of
 -- comments and string literals so consumers can split on them safely.
+-- Classes: matched, amount_mismatch, missing_in_external, missing_in_gl,
+--          duplicate_in_external, manual_review (recon_key does not follow the
+--          standard RK-###### pattern, e.g. journal corrections — needs a human)
 
 -- 1) Classify every recon_key group
 CREATE OR REPLACE TABLE workspace.recon_demo.recon_exceptions AS
@@ -35,7 +38,9 @@ joined AS (
          ext.ext_distinct_line_refs,
          ext.ext_amount,
          CASE
-           WHEN dup.recon_key IS NOT NULL THEN 'duplicate_in_external'
+           WHEN COALESCE(gl.recon_key, ext.recon_key) NOT RLIKE '^RK-[0-9]{6}$'
+                 THEN 'manual_review'
+            WHEN dup.recon_key IS NOT NULL THEN 'duplicate_in_external'
            WHEN gl.recon_key IS NULL THEN 'missing_in_gl'
            WHEN ext.recon_key IS NULL THEN 'missing_in_external'
            WHEN gl.gl_amount <> ext.ext_amount THEN 'amount_mismatch'
